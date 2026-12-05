@@ -164,6 +164,67 @@ class ServerStorage
     end
   end
 
+  # ── alerts ──────────────────────────────────────────────────────────────
+
+  def alerts
+    load_json("alerts") || {}
+  end
+
+  def all_alerts
+    alerts
+  end
+
+  def set_alert(name, rule)
+    @mutex.synchronize do
+      a = load_json("alerts") || {}
+      a[name] = rule
+      save_json("alerts", a)
+    end
+  end
+
+  def get_alert(name)
+    alerts[name]
+  end
+
+  def delete_alert(name)
+    @mutex.synchronize do
+      a = load_json("alerts") || {}
+      a.delete(name)
+      save_json("alerts", a)
+    end
+  end
+
+  def update_alert_state(name, state)
+    @mutex.synchronize do
+      a = load_json("alerts") || {}
+      return unless a[name]
+      a[name].merge!(state)
+      save_json("alerts", a)
+    end
+  end
+
+  # ── alert history ──────────────────────────────────────────────────────
+
+  def add_alert_event(name, hwid, value, status)
+    @mutex.synchronize do
+      h = load_json("alert_history") || []
+      h << {
+        "time"   => Time.now.strftime("%Y-%m-%d %H:%M:%S"),
+        "alert"  => name,
+        "client" => hwid,
+        "value"  => value,
+        "status" => status,
+      }
+      h = h.last(500)
+      save_json("alert_history", h)
+    end
+  end
+
+  def alert_history(n = 50)
+    h = load_json("alert_history") || []
+    h.last(n)
+  end
+
   # ── history (daily log files) ──────────────────────────────────────────
 
   def add_history(line, target: nil)

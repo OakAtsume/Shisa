@@ -1,26 +1,17 @@
 # frozen_string_literal: true
 
-# Skeleton: event-driven Diffie server with JSON event dispatch.
-#
-#   ruby examples/protocol_server.rb [port]      (default 8081)
-#
-# Mirrors the Crystal protocol_client.cr design. The three layers:
-#
-#   Transport   SocketServer + Diffie::Session + FrameParser  (transport.rb)
-#   Protocol    Envelope (JSON) + Dispatcher (event -> handler)
-#   Handlers    hello, heartbeat, sysinfo, message, ...  (you add these)
-#
-# Adding a new event is: define the handler, register it, done.
 require "json"
 require_relative "transport"
+
+module MessageType
+  MSG_JSON        = 0x00
+  MSG_TUNNEL_DATA = 0x01
+end
 
 # =============================================================================
 # Protocol layer: envelope + dispatcher
 # =============================================================================
 
-# Every message on the wire is a JSON envelope. The `event` field decides
-# which handler runs; `payload` carries event-specific data; `id` is an
-# optional correlation token for request/reply pairs.
 module Protocol
   Envelope = Struct.new(:event, :id, :payload, keyword_init: true) do
     def self.from_json(raw)
@@ -40,30 +31,46 @@ module Protocol
     end
   end
 
-  # Routes decoded envelopes to registered handlers by event name.
-  # Unknown events go to the fallback (logged, not crashed), so the two
-  # sides can evolve independently.
   class Dispatcher
     def initialize
       @handlers = Hash.new { |h, k| h[k] = [] }
       @fallback = nil
+      @binary_tunnel_handler = nil
     end
 
-    # Register a handler for an event. Multiple handlers per event run
-    # in registration order.
     def on(event, &block)
       @handlers[event.to_s] << block
     end
 
-    # Called for any event with no registered handler.
     def on_unhandled(&block)
       @fallback = block
     end
 
-    # Parse raw decrypted string as an Envelope and dispatch.
-    # +client_id+ and +server+ are passed through so handlers can reply.
+    def on_binary_tunnel(&block)
+      @binary_tunnel_handler = block
+    end
+
     def dispatch(client_id, server, raw)
-      env = Envelope.from_json(raw)
+      raw = raw.b if raw.is_a?(String)
+      return if raw.empty?
+
+      type_byte = raw.getbyte(0)
+      payload = raw.byteslice(1, raw.bytesize - 1)
+
+      case type_byte
+      when MessageType::MSG_JSON
+        dispatch_json(client_id, server, payload)
+      when MessageType::MSG_TUNNEL_DATA
+        dispatch_binary_tunnel(client_id, server, payload)
+      else
+        $stderr.puts "[dispatch] unknown message type 0x#{type_byte.to_s(16).rjust(2, '0')} from #{client_id}, dropping"
+      end
+    end
+
+    private
+
+    def dispatch_json(client_id, server, payload)
+      env = Envelope.from_json(payload)
       list = @handlers[env.event]
       if list && !list.empty?
         list.each { |h| h.call(client_id, server, env) }
@@ -71,9 +78,25 @@ module Protocol
         @fallback.call(client_id, server, env)
       end
     rescue JSON::ParserError
-      # Not every message is JSON yet (e.g. a plain-text legacy client).
-      # Log it and carry on.
-      $stderr.puts "[dispatch] not JSON from #{client_id}: #{raw.to_s.encode('UTF-8', invalid: :replace, undef: :replace, replace: '?')[0, 120]}"
+      $stderr.puts "[dispatch] invalid JSON from #{client_id}"
+    end
+
+    def dispatch_binary_tunnel(client_id, server, payload)
+      if payload.bytesize < 13
+        $stderr.puts "[dispatch] binary tunnel too short from #{client_id} (#{payload.bytesize + 1} bytes)"
+        return
+      end
+
+      conn_id = payload.byteslice(0, 12)
+      data = payload.byteslice(12, payload.bytesize - 12)
+
+      if @binary_tunnel_handler
+        begin
+          @binary_tunnel_handler.call(client_id, server, conn_id, data)
+        rescue => ex
+          $stderr.puts "[tunnel] handler error on #{conn_id}: #{ex.message}"
+        end
+      end
     end
   end
 end
@@ -92,7 +115,6 @@ class ProtocolServer
     wire_transport_events
   end
 
-  # Register an event handler directly on the server for convenience.
   def on(event, &block)
     @dispatcher.on(event, &block)
   end
@@ -101,28 +123,37 @@ class ProtocolServer
     @dispatcher.on_unhandled(&block)
   end
 
-  # Send a structured Envelope to one client.
-  def send_envelope(client_id, env)
-    @transport.write(client_id, env.to_json)
+  def on_binary_tunnel(&block)
+    @dispatcher.on_binary_tunnel(&block)
   end
 
-  # Shorthand: send an event with no payload.
+  def send_envelope(client_id, env)
+    json = env.to_json
+    msg = (MessageType::MSG_JSON.chr.b + json.b)
+    @transport.write(client_id, msg)
+  end
+
+  def send_tunnel_data(client_id, conn_id, data)
+    msg = String.new(capacity: 1 + 12 + data.bytesize)
+    msg << MessageType::MSG_TUNNEL_DATA.chr.b
+    msg << conn_id.b[0, 12]
+    msg << data.b
+    @transport.write(client_id, msg)
+  end
+
   def send_event(client_id, event)
     send_envelope(client_id, Protocol::Envelope.new(event: event))
   end
 
-  # Shorthand: send an event with a payload hash.
   def send_eventPayload(client_id, event, payload)
     send_envelope(client_id, Protocol::Envelope.new(event: event, payload: payload))
   end
 
-  # Broadcast an envelope to every connected client.
   def broadcast(env)
     ids = @transport.clients.keys
     ids.count { |id| send_envelope(id, env) }
   end
 
-  # Broadcast an event with optional payload.
   def broadcast_event(event, payload = nil)
     broadcast(Protocol::Envelope.new(event: event, payload: payload))
   end
@@ -142,22 +173,18 @@ class ProtocolServer
   private
 
   def wire_transport_events
-    # Route every decrypted message through the dispatcher.
     @transport.on(:onMessage) do |client_id, _socket, raw|
       @dispatcher.dispatch(client_id, self, raw)
     end
 
-    # Transport-level events are still available through the dispatcher
-    # as pseudo-events, so handlers can react to connect/disconnect the
-    # same way they react to protocol messages.
     @transport.on(:onConnect) do |client_id, _socket|
       @dispatcher.dispatch(client_id, self,
-        Protocol::Envelope.new(event: "_connect").to_json)
+        (MessageType::MSG_JSON.chr.b + Protocol::Envelope.new(event: "_connect").to_json.b))
     end
 
     @transport.on(:onDisconnect) do |client_id, _socket|
       @dispatcher.dispatch(client_id, self,
-        Protocol::Envelope.new(event: "_disconnect").to_json)
+        (MessageType::MSG_JSON.chr.b + Protocol::Envelope.new(event: "_disconnect").to_json.b))
     end
 
     @transport.on(:onProtocolError) do |client_id, _socket, error_id, message|
@@ -192,7 +219,3 @@ def resolve(server, id)
   else (puts("ambiguous id '#{id}': #{matches.join(', ')}"); nil)
   end
 end
-
-# =============================================================================
-# Handlers: register as many as you need
-# =============================================================================

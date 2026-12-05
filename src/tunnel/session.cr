@@ -182,7 +182,7 @@ module Diffie
     extend self
 
     HEADER_SIZE = 4
-    MAX_FRAME   = 500_000_000
+    MAX_FRAME   = 1_048_576
 
     def frame(record : Bytes) : Bytes
       framed = Bytes.new(HEADER_SIZE + record.size)

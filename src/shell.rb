@@ -4,6 +4,7 @@
 # Provides client selection (use), filesystem commands, remote exec,
 # file transfer, sysadmin/network tools, port forwarding, groups, and history.
 
+require "openssl"
 require "securerandom"
 require "digest"
 require "tempfile"
@@ -13,6 +14,7 @@ require "timeout"
 require "readline"
 require_relative "storage"
 require_relative "tunnel_server"
+require_relative "alert_monitor"
 
 # Thread-safe request-reply synchronization.
 class ReplyWaiter
@@ -40,14 +42,14 @@ class Shell
   CHUNK_SIZE = 65_536
 
   GLOBAL_COMMANDS = %w[
-    use who list broadcast kick group alias note history script scp help quit exit
+    use who list broadcast kick group alias note history script scp keys sweep grep alert help quit exit
   ].freeze
 
   CLIENT_COMMANDS = %w[
     cd pwd ls cat edit exec download upload ps top reboot shutdown
-    ifconfig netstat forward tunnels tunnel sessions shell memfile
+    ifconfig netstat forward tunnels tunnel socks sessions shell memfile
     cron journal restart migrate daemonize kill-daemon escalate
-    service watch find pkg script scp route
+    service watch find pkg script scp route selinux firewall users
     who info back help quit exit
   ].freeze
 
@@ -56,6 +58,7 @@ class Shell
     @waiter     = ReplyWaiter.new
     @storage    = ServerStorage.new
     @tunnel_mgr = TunnelManager.new(server)
+    @alert_mon  = AlertMonitor.new(self, server, @storage)
     @target     = nil       # client ID
     @group      = nil       # group name (mutually exclusive with @target)
     @listen_sessions = {}   # listen_id => { client_id:, tty: }
@@ -66,6 +69,7 @@ class Shell
     @recording_commands = []
     register_reply_handlers
     setup_readline
+    @alert_mon.start
   end
 
   def run
@@ -279,8 +283,12 @@ class Shell
     when "history"          then cmd_history(rest)
     when "script"           then cmd_script(rest)
     when "scp"              then cmd_scp(rest)
+    when "keys"             then cmd_keys(rest)
+    when "sweep"            then cmd_sweep(rest)
+    when "grep"             then cmd_grep(rest)
+    when "alert", "alerts"  then cmd_alert(rest)
     when "help", "h", "?"   then puts help_text
-    when "refresh"          then cmd_refresh
+    when "refresh"          then cmd_keys("reload")
     when "clear"            then printf("\033[2J\033[H")
     when "quit", "exit", "q" then throw :quit
     else say "unknown command '#{cmd}' — type 'help'"
@@ -324,6 +332,7 @@ class Shell
     when "forward", "fwd"    then require_single!(:forward) && cmd_forward(rest)
     when "tunnels"           then cmd_tunnels
     when "tunnel"            then cmd_tunnel(rest)
+    when "socks"             then require_single!(:socks) && cmd_socks(rest)
     # sessions
     when "sessions", "session" then cmd_sessions(rest)
     # interactive shell
@@ -349,6 +358,10 @@ class Shell
     when "pkg", "apt", "dnf", "pacman" then cmd_pkg(rest)
     when "route"             then require_single!(:route) && cmd_route(rest)
     when "update"            then require_single!(:update) && cmd_update(rest)
+    # security / admin
+    when "selinux", "se"     then cmd_selinux(rest)
+    when "firewall", "fw"    then cmd_firewall(rest)
+    when "users", "user"     then cmd_users(rest)
     # script / scp
     when "script"            then cmd_script(rest)
     when "scp"               then cmd_scp(rest)
@@ -475,14 +488,499 @@ class Shell
     say "kicked #{hwid[0,12]}"
   end
 
-  # ── refresh authorized keys ──────────────────────────────────────────────
+  # ── key management ──────────────────────────────────────────────────────
 
-  def cmd_refresh
-    keys_dir = File.join(File.dirname(__FILE__), "..", "keys", "authorized_clients")
+  def cmd_keys(rest)
+    sub, args = rest&.split(" ", 2) || [nil, nil]
+    case sub&.downcase
+    when "list", "ls", nil
+      keys_dir = authorized_keys_dir
+      files = Dir.glob(File.join(keys_dir, "*.pub")).sort
+      if files.empty?
+        say "no authorized client keys"
+        return
+      end
+      puts "  %-18s %-64s %s" % ["PREFIX", "PUBLIC KEY", "FILE"]
+      puts "  " + "-" * 96
+      files.each do |f|
+        hex = File.read(f).strip
+        prefix = File.basename(f, ".pub")
+        puts "  %-18s %-64s %s" % [prefix, hex, File.basename(f)]
+      end
+      puts
+      say "#{files.size} authorized client key#{files.size == 1 ? '' : 's'}"
+
+    when "generate", "gen"
+      keys_dir = authorized_keys_dir
+      key = OpenSSL::PKey.generate_key("ED25519")
+      priv_hex = key.raw_private_key.unpack1("H*")
+      pub_hex = key.raw_public_key.unpack1("H*")
+      prefix = pub_hex[0, 16]
+      pub_path = File.join(keys_dir, "#{prefix}.pub")
+
+      if File.exist?(pub_path)
+        say "key with prefix #{prefix} already exists"
+        return
+      end
+
+      File.write(pub_path, pub_hex)
+      reload_authorized_keys
+
+      puts
+      puts "  \e[1mGenerated Ed25519 keypair:\e[0m"
+      puts "    Prefix:      #{prefix}"
+      puts "    Public key:  #{pub_hex}"
+      puts "    Private key: #{priv_hex}"
+      puts "    Saved to:    #{pub_path}"
+      puts
+      puts "  \e[1mFor client.cr:\e[0m"
+      puts "    CLIENT_PRIVATE_KEY = \"#{priv_hex}\""
+      puts
+      puts "  \e[33mSave the private key now — it is not stored on the server.\e[0m"
+      puts
+
+    when "revoke", "rm", "remove", "delete"
+      prefix = args&.strip
+      return say("usage: keys revoke <prefix>") unless prefix && !prefix.empty?
+
+      keys_dir = authorized_keys_dir
+      matches = Dir.glob(File.join(keys_dir, "*.pub")).select do |f|
+        File.basename(f, ".pub").start_with?(prefix)
+      end
+
+      if matches.empty?
+        say "no key matching prefix '#{prefix}'"
+        return
+      end
+
+      if matches.size > 1
+        say "ambiguous prefix '#{prefix}', matches:"
+        matches.each { |f| puts "    #{File.basename(f, '.pub')}" }
+        return
+      end
+
+      file = matches.first
+      pub_hex = File.read(file).strip
+      full_prefix = File.basename(file, ".pub")
+      print "  \e[31mRevoke key #{full_prefix}? [y/N]\e[0m "
+      confirm = $stdin.gets&.chomp
+      return unless confirm&.downcase == "y"
+
+      File.delete(file)
+      reload_authorized_keys
+      say "revoked key #{full_prefix}"
+
+    when "import"
+      hex = args&.strip
+      return say("usage: keys import <64-char-hex-pubkey>") unless hex && !hex.empty?
+
+      unless hex.match?(/\A[0-9a-fA-F]{64}\z/)
+        say "invalid key: expected 64 hex characters (32-byte Ed25519 public key)"
+        return
+      end
+
+      hex = hex.downcase
+      prefix = hex[0, 16]
+      keys_dir = authorized_keys_dir
+      pub_path = File.join(keys_dir, "#{prefix}.pub")
+
+      if File.exist?(pub_path)
+        existing = File.read(pub_path).strip
+        if existing == hex
+          say "key #{prefix} is already authorized"
+        else
+          say "prefix collision: #{prefix} already exists with a different key"
+        end
+        return
+      end
+
+      File.write(pub_path, hex)
+      reload_authorized_keys
+      say "imported and authorized key #{prefix}"
+
+    when "fingerprint", "fp"
+      prefix = args&.strip
+      keys_dir = authorized_keys_dir
+
+      if prefix && !prefix.empty?
+        matches = Dir.glob(File.join(keys_dir, "*.pub")).select do |f|
+          File.basename(f, ".pub").start_with?(prefix)
+        end
+        return say("no key matching '#{prefix}'") if matches.empty?
+        files = matches
+      else
+        files = Dir.glob(File.join(keys_dir, "*.pub")).sort
+        return say("no authorized keys") if files.empty?
+      end
+
+      files.each do |f|
+        hex = File.read(f).strip
+        raw = [hex].pack("H*")
+        fp = OpenSSL::Digest::SHA256.hexdigest(raw).scan(/../).join(":")
+        puts "  %-18s SHA256:%s" % [File.basename(f, ".pub"), fp]
+      end
+
+    when "reload"
+      reload_authorized_keys
+      count = @server.transport.authorized_client_keys.size
+      say "reloaded #{count} authorized client key#{count == 1 ? '' : 's'}"
+
+    else
+      puts <<~TXT
+        keys [list]                    list authorized client keys
+        keys generate                  generate new Ed25519 keypair + authorize
+        keys revoke <prefix>           revoke a key (prefix match, confirmation)
+        keys import <hex>              import and authorize a 64-char hex public key
+        keys fingerprint [prefix]      show SHA256 fingerprints
+        keys reload                    reload keys from disk (same as 'refresh')
+      TXT
+    end
+  end
+
+  def authorized_keys_dir
+    dir = File.join(File.dirname(__FILE__), "..", "keys", "authorized_clients")
+    FileUtils.mkdir_p(dir) unless Dir.exist?(dir)
+    dir
+  end
+
+  def reload_authorized_keys
+    keys_dir = authorized_keys_dir
     files = Dir.glob(File.join(keys_dir, "*.pub"))
     keys = files.map { |f| [File.read(f).strip].pack("H*").b }
     @server.transport.authorized_client_keys = keys
-    say "reloaded #{keys.size} authorized client key#{keys.size == 1 ? '' : 's'} from keys/authorized_clients/"
+  end
+
+  # ── fleet-wide sweep / grep ──────────────────────────────────────────
+
+  def cmd_sweep(rest)
+    return say("usage: sweep <@group|*> <command>") if rest.nil? || rest.strip.empty?
+
+    target_spec, cmd = rest.strip.split(" ", 2)
+    return say("usage: sweep <@group|*> <command>") unless cmd && !cmd.empty?
+
+    sids = resolve_fleet_target(target_spec)
+    return unless sids
+
+    say "sweeping #{sids.size} client(s): #{cmd}"
+    results = {}
+    threads = sids.map do |cid|
+      Thread.new do
+        req_id = SecureRandom.hex(4)
+        queue = @waiter.register(req_id)
+        send_req(cid, "exec", { cmd: cmd }, id: req_id)
+        begin
+          reply = Timeout.timeout(120) { queue.pop }
+          results[cid] = reply
+        rescue Timeout::Error
+          results[cid] = nil
+        ensure
+          @waiter.unregister(req_id)
+        end
+      end
+    end
+    threads.each(&:join)
+
+    results.each do |cid, reply|
+      hwid = hwid_of(cid) || cid[0, 12]
+      hostname = @server.clients.dig(cid, :sysinfo, :hostname)&.to_s
+      label = hostname && !hostname.empty? ? "#{hwid[0,12]} (#{hostname})" : hwid[0, 12]
+      prefix = "\e[36m[#{label}]\e[0m "
+
+      unless reply
+        puts "#{prefix}\e[31mtimeout\e[0m"
+        next
+      end
+
+      p = reply.payload
+      out = p[:stdout]&.to_s&.rstrip
+      err = p[:stderr]&.to_s&.rstrip
+      code = p[:exit_code]
+
+      if out && !out.empty?
+        out.each_line { |l| puts "#{prefix}#{l.chomp}" }
+      end
+      puts "#{prefix}\e[31m#{err}\e[0m" if err && !err.empty?
+      puts "#{prefix}\e[33m[exit #{code}]\e[0m" if code && code != 0
+      puts "#{prefix}\e[90m(no output)\e[0m" if (out.nil? || out.empty?) && (err.nil? || err.empty?) && (code.nil? || code == 0)
+    end
+    puts
+    ok = results.count { |_, r| r && r.payload[:exit_code].to_i == 0 }
+    say "sweep complete: #{ok}/#{sids.size} succeeded"
+  end
+
+  def cmd_grep(rest)
+    return say("usage: grep <@group|*> <path> <pattern>") if rest.nil? || rest.strip.empty?
+
+    parts = rest.strip.split(" ", 3)
+    return say("usage: grep <@group|*> <path> <pattern>") unless parts.size == 3
+
+    target_spec, path, pattern = parts
+    sids = resolve_fleet_target(target_spec)
+    return unless sids
+
+    cmd = "grep -rnH #{shell_escape(pattern)} #{shell_escape(path)} 2>/dev/null | head -200"
+    say "grepping #{sids.size} client(s): #{pattern} in #{path}"
+    results = {}
+    threads = sids.map do |cid|
+      Thread.new do
+        req_id = SecureRandom.hex(4)
+        queue = @waiter.register(req_id)
+        send_req(cid, "exec", { cmd: cmd }, id: req_id)
+        begin
+          reply = Timeout.timeout(60) { queue.pop }
+          results[cid] = reply
+        rescue Timeout::Error
+          results[cid] = nil
+        ensure
+          @waiter.unregister(req_id)
+        end
+      end
+    end
+    threads.each(&:join)
+
+    total_matches = 0
+    results.each do |cid, reply|
+      hwid = hwid_of(cid) || cid[0, 12]
+      hostname = @server.clients.dig(cid, :sysinfo, :hostname)&.to_s
+      label = hostname && !hostname.empty? ? "#{hwid[0,12]} (#{hostname})" : hwid[0, 12]
+      prefix = "\e[36m[#{label}]\e[0m "
+
+      unless reply
+        puts "#{prefix}\e[31mtimeout\e[0m"
+        next
+      end
+
+      p = reply.payload
+      out = p[:stdout]&.to_s&.rstrip
+      if out && !out.empty?
+        lines = out.lines
+        total_matches += lines.size
+        lines.each { |l| puts "#{prefix}#{l.chomp}" }
+      else
+        puts "#{prefix}\e[90m(no matches)\e[0m"
+      end
+    end
+    puts
+    say "grep complete: #{total_matches} match(es) across #{results.count { |_, r| r }} client(s)"
+  end
+
+  def resolve_fleet_target(spec)
+    if spec == "*"
+      sids = @server.clients.keys
+      if sids.empty?
+        say "no clients connected"
+        return nil
+      end
+      sids
+    elsif spec.start_with?("@")
+      gname = spec[1..]
+      unless @storage.group_names.include?(gname)
+        say "no group '#{gname}'"
+        return nil
+      end
+      sids = @storage.group_members(gname).filter_map { |hwid| socket_for_hwid(hwid) }
+      if sids.empty?
+        say "group '#{gname}' has no online members"
+        return nil
+      end
+      sids
+    else
+      hwid = resolve(spec)
+      return nil unless hwid
+      sid = socket_for_hwid(hwid)
+      return say("#{spec} is offline") unless sid
+      [sid]
+    end
+  end
+
+  # ── health checks / alerts ───────────────────────────────────────────
+
+  def cmd_alert(rest)
+    sub, args = rest&.split(" ", 2) || [nil, nil]
+    case sub&.downcase
+    when "add", "create"
+      return say("usage: alert add <name> \"<condition>\" <@group|*>") unless args && !args.empty?
+
+      if args =~ /\A(\S+)\s+"([^"]+)"\s+(\S+)\z/ || args =~ /\A(\S+)\s+'([^']+)'\s+(\S+)\z/
+        name, condition, target = $1, $2, $3
+      else
+        parts = args.split(" ", 3)
+        if parts.size == 3
+          name, condition, target = parts[0], parts[1], parts[2]
+        else
+          return say("usage: alert add <name> \"<condition>\" <@group|*>")
+        end
+      end
+
+      parsed = @alert_mon.send(:parse_condition, condition)
+      unless parsed
+        say "unrecognized condition: #{condition}"
+        puts
+        puts "  Supported conditions:"
+        puts "    disk <mount> > <N>%       disk usage exceeds N%"
+        puts "    mem < <N>MB               available memory drops below N MB"
+        puts "    load > <N>                1-min load average exceeds N"
+        puts "    cpu > <N>%                CPU usage exceeds N%"
+        puts "    swap > <N>%               swap usage exceeds N%"
+        return
+      end
+
+      @storage.set_alert(name, {
+        "condition"  => condition,
+        "target"     => target,
+        "enabled"    => true,
+        "triggered"  => {},
+        "last_check" => nil,
+        "created"    => Time.now.strftime("%Y-%m-%d %H:%M:%S"),
+      })
+      say "alert '#{name}' added: #{condition} on #{target}"
+
+    when "remove", "rm", "delete"
+      name = args&.strip
+      return say("usage: alert remove <name>") unless name && !name.empty?
+      unless @storage.get_alert(name)
+        say "no alert '#{name}'"
+        return
+      end
+      @storage.delete_alert(name)
+      say "removed alert '#{name}'"
+
+    when "list", "ls", nil
+      alerts = @storage.all_alerts
+      if alerts.empty?
+        say "no alerts configured"
+        return
+      end
+
+      puts format("  %-3s %-16s %-7s %-24s %-16s %-20s %s", "#", "NAME", "STATE", "CONDITION", "TARGET", "LAST CHECK", "TRIGGERED")
+      puts "  " + "-" * 110
+      alerts.each_with_index do |(name, rule), i|
+        triggered = rule["triggered"] || {}
+        enabled = rule["enabled"] != false
+        state = if !enabled
+          "\e[90mdisabled\e[0m"
+        elsif triggered.empty?
+          "\e[32mok\e[0m"
+        else
+          "\e[31mALERT\e[0m"
+        end
+
+        last = rule["last_check"] || "-"
+        trig_summary = if triggered.empty?
+          "-"
+        else
+          triggered.map { |hwid, info| "#{hwid[0,8]}(#{info['value']})" }.join(", ")
+        end
+
+        puts format("  %-3d %-16s %-16s %-24s %-16s %-20s %s",
+          i + 1, name[0, 16], state, rule["condition"][0, 24], rule["target"][0, 16], last, trig_summary[0, 40])
+      end
+
+    when "enable"
+      name = args&.strip
+      return say("usage: alert enable <name>") unless name && !name.empty?
+      unless @storage.get_alert(name)
+        say "no alert '#{name}'"
+        return
+      end
+      @storage.update_alert_state(name, { "enabled" => true })
+      say "enabled alert '#{name}'"
+
+    when "disable"
+      name = args&.strip
+      return say("usage: alert disable <name>") unless name && !name.empty?
+      unless @storage.get_alert(name)
+        say "no alert '#{name}'"
+        return
+      end
+      @storage.update_alert_state(name, { "enabled" => false })
+      say "disabled alert '#{name}'"
+
+    when "check"
+      say "running checks..."
+      @alert_mon.check_now
+      say "check complete"
+
+    when "history", "log"
+      n = (args&.strip&.to_i rescue 50) || 50
+      events = @storage.alert_history(n)
+      if events.empty?
+        say "no alert history"
+        return
+      end
+      puts format("  %-20s %-16s %-14s %-10s %s", "TIME", "ALERT", "CLIENT", "STATUS", "VALUE")
+      puts "  " + "-" * 72
+      events.reverse.each do |e|
+        status_color = e["status"] == "triggered" ? "\e[31m" : "\e[32m"
+        puts format("  %-20s %-16s %-14s %s%-10s\e[0m %s",
+          e["time"], e["alert"][0, 16], e["client"][0, 14],
+          status_color, e["status"], e["value"])
+      end
+
+    when "interval"
+      seconds = args&.strip&.to_i
+      return say("usage: alert interval <seconds>") unless seconds && seconds > 0
+      @alert_mon.interval = seconds
+      say "alert check interval set to #{seconds}s"
+
+    when "show"
+      name = args&.strip
+      return say("usage: alert show <name>") unless name && !name.empty?
+      rule = @storage.get_alert(name)
+      return say("no alert '#{name}'") unless rule
+
+      puts
+      puts "  \e[1m#{name}\e[0m"
+      puts "    Condition:  #{rule['condition']}"
+      puts "    Target:     #{rule['target']}"
+      puts "    Enabled:    #{rule['enabled'] != false}"
+      puts "    Created:    #{rule['created'] || '-'}"
+      puts "    Last check: #{rule['last_check'] || '-'}"
+
+      triggered = rule["triggered"] || {}
+      if triggered.empty?
+        puts "    Status:     \e[32mok\e[0m"
+      else
+        puts "    Status:     \e[31mtriggered (#{triggered.size})\e[0m"
+        triggered.each do |hwid, info|
+          hostname = nil
+          @server.clients.each do |sid, c|
+            hw = (c.dig(:sysinfo, :hwid) || c.dig(:sysinfo, "hwid"))&.to_s
+            if hw == hwid
+              hostname = (c.dig(:sysinfo, :hostname) || c.dig(:sysinfo, "hostname"))&.to_s
+              break
+            end
+          end
+          label = hostname && !hostname.empty? ? "#{hwid[0,12]} (#{hostname})" : hwid[0, 12]
+          puts "      #{label}: #{info['value']} at #{info['time']}"
+        end
+      end
+      puts
+
+    else
+      puts <<~TXT
+        alert add <name> "<condition>" <target>   create an alert rule
+        alert remove <name>                       delete an alert
+        alert list                                show all alerts and status
+        alert show <name>                         show alert details
+        alert enable <name>                       enable an alert
+        alert disable <name>                      disable an alert
+        alert check                               run all checks now
+        alert history [n]                         show alert event history
+        alert interval <seconds>                  set check interval (default: 60s)
+
+        Conditions:
+          "disk / > 90%"            disk usage on mount exceeds N%
+          "mem < 500MB"             available memory below N MB
+          "load > 4"                1-min load average exceeds N
+          "cpu > 80%"               CPU usage exceeds N%
+          "swap > 50%"              swap usage exceeds N%
+
+        Targets:
+          @group                    check members of a group
+          @all / *                  check all connected clients
+      TXT
+    end
   end
 
   # ── groups ──────────────────────────────────────────────────────────────
@@ -2473,11 +2971,12 @@ class Shell
   def cmd_tunnels
     local_tunnels  = @tunnel_mgr.list
     remote_tunnels = @tunnel_mgr.list_remote
-    if local_tunnels.empty? && remote_tunnels.empty?
+    socks_proxies  = @tunnel_mgr.list_socks
+    if local_tunnels.empty? && remote_tunnels.empty? && socks_proxies.empty?
       say "no active tunnels"
       return
     end
-    fmt = "  %3s  %-4s %-24s %-24s %-10s %s"
+    fmt = "  %3s  %-5s %-24s %-24s %-10s %s"
     puts format(fmt, "#", "TYPE", "LISTEN", "TARGET", "CLIENT", "CONNS")
     puts "  " + "-" * 80
     local_tunnels.each do |t|
@@ -2496,6 +2995,14 @@ class Shell
         t.client_id[0,10],
         conns.to_s)
     end
+    socks_proxies.each do |s|
+      conns = @tunnel_mgr.connection_count(s.num)
+      puts format(fmt, s.num, "SOCKS",
+        "127.0.0.1:#{s.local_port}",
+        "(dynamic)",
+        s.client_id[0,10],
+        conns.to_s)
+    end
   end
 
   def cmd_tunnel(rest)
@@ -2511,6 +3018,688 @@ class Shell
       end
     else
       say "usage: tunnel close <#>"
+    end
+  end
+
+  # ── SELinux management ──────────────────────────────────────────────────
+
+  def cmd_selinux(rest)
+    sub, args = rest&.split(" ", 2) || [nil, nil]
+    case sub&.downcase
+    when nil, "status"
+      if multi_target?
+        print_multi(parallel_request("exec", { cmd: "getenforce 2>/dev/null && sestatus 2>/dev/null || echo 'SELinux not available'" }, timeout: 10)) do |r|
+          p = r.payload
+          next ["error: #{p[:error]}"] if p&.dig(:error)
+          (p[:stdout]&.to_s || "(no output)").lines.map(&:chomp)
+        end
+      else
+        reply = request(target_ids.first, "exec", { cmd: "getenforce 2>/dev/null && echo '---' && sestatus 2>/dev/null || echo 'SELinux not available'" }, timeout: 10)
+        return unless reply
+        p = reply.payload
+        out = p[:stdout]&.to_s&.strip
+        if out&.include?("not available")
+          say "SELinux is not available on this system"
+        else
+          puts out
+        end
+      end
+
+    when "mode"
+      mode = args&.strip&.downcase
+      return say("usage: selinux mode <enforcing|permissive>") unless mode && %w[enforcing permissive].include?(mode)
+
+      ids = target_ids
+      names = ids.map { |i| i[0, 8] }.join(", ")
+      print "  \e[33mSet SELinux to #{mode} on #{names}? [y/N]\e[0m "
+      confirm = $stdin.gets&.chomp
+      return unless confirm&.downcase == "y"
+
+      ids.each do |cid|
+        reply = request(cid, "exec", { cmd: "setenforce #{mode == 'enforcing' ? '1' : '0'} 2>&1 && getenforce" }, timeout: 10)
+        prefix = ids.size > 1 ? "[#{cid[0, 8]}] " : ""
+        if reply && reply.payload
+          p = reply.payload
+          if p[:exit_code].to_i == 0
+            say "#{prefix}SELinux set to #{p[:stdout]&.to_s&.strip}"
+          else
+            say "#{prefix}failed: #{(p[:stderr] || p[:stdout]).to_s.strip}"
+          end
+        else
+          say "#{prefix}timeout"
+        end
+      end
+
+    when "booleans", "bool", "bools"
+      filter = args&.strip
+      cmd = "getsebool -a 2>/dev/null"
+      cmd += " | grep -i #{shell_escape(filter)}" if filter && !filter.empty?
+
+      if multi_target?
+        print_multi(parallel_request("exec", { cmd: cmd }, timeout: 15)) do |r|
+          p = r.payload
+          next ["error: #{p[:error]}"] if p&.dig(:error)
+          out = p[:stdout]&.to_s&.strip
+          next ["(no output)"] if out.nil? || out.empty?
+          out.lines.map(&:chomp)
+        end
+      else
+        reply = request(target_ids.first, "exec", { cmd: cmd }, timeout: 15)
+        return unless reply
+        p = reply.payload
+        out = p[:stdout]&.to_s&.strip
+        return say("no results") if out.nil? || out.empty?
+        paged(out.lines.map { |l| "  #{l.chomp}" })
+      end
+
+    when "setsebool", "setbool"
+      parts = args&.split(" ", 2)
+      return say("usage: selinux setsebool <name> <on|off>") unless parts && parts.size == 2
+      name, val = parts
+      val = val.strip.downcase
+      return say("value must be on or off") unless %w[on off 1 0].include?(val)
+
+      ids = target_ids
+      ids.each do |cid|
+        reply = request(cid, "exec", { cmd: "setsebool -P #{shell_escape(name)} #{val} 2>&1" }, timeout: 30)
+        prefix = ids.size > 1 ? "[#{cid[0, 8]}] " : ""
+        if reply && reply.payload
+          p = reply.payload
+          if p[:exit_code].to_i == 0
+            say "#{prefix}#{name} = #{val}"
+          else
+            say "#{prefix}failed: #{(p[:stderr] || p[:stdout]).to_s.strip}"
+          end
+        else
+          say "#{prefix}timeout"
+        end
+      end
+
+    when "context", "ctx"
+      path = args&.strip
+      return say("usage: selinux context <path>") unless path && !path.empty?
+
+      if multi_target?
+        print_multi(parallel_request("exec", { cmd: "ls -lZ #{shell_escape(path)} 2>&1" }, timeout: 10)) do |r|
+          p = r.payload
+          (p[:stdout]&.to_s || p[:stderr]&.to_s || "(no output)").lines.map(&:chomp)
+        end
+      else
+        reply = request(target_ids.first, "exec", { cmd: "ls -lZ #{shell_escape(path)} 2>&1" }, timeout: 10)
+        return unless reply
+        puts reply.payload[:stdout].to_s
+      end
+
+    when "restorecon"
+      path = args&.strip
+      return say("usage: selinux restorecon <path>") unless path && !path.empty?
+
+      ids = target_ids
+      ids.each do |cid|
+        reply = request(cid, "exec", { cmd: "restorecon -Rv #{shell_escape(path)} 2>&1" }, timeout: 30)
+        prefix = ids.size > 1 ? "[#{cid[0, 8]}] " : ""
+        if reply && reply.payload
+          p = reply.payload
+          out = p[:stdout]&.to_s&.strip
+          if p[:exit_code].to_i == 0
+            say "#{prefix}#{out.empty? ? 'no changes needed' : out}"
+          else
+            say "#{prefix}failed: #{(p[:stderr] || p[:stdout]).to_s.strip}"
+          end
+        else
+          say "#{prefix}timeout"
+        end
+      end
+
+    when "audit"
+      lines = (args&.strip&.to_i rescue 50) || 50
+      cmd = "ausearch -m avc -ts recent 2>/dev/null | tail -#{lines}"
+
+      if multi_target?
+        print_multi(parallel_request("exec", { cmd: cmd }, timeout: 15)) do |r|
+          p = r.payload
+          out = p[:stdout]&.to_s&.strip
+          next ["(no denials)"] if out.nil? || out.empty?
+          out.lines.map(&:chomp)
+        end
+      else
+        reply = request(target_ids.first, "exec", { cmd: cmd }, timeout: 15)
+        return unless reply
+        p = reply.payload
+        out = p[:stdout]&.to_s&.strip
+        out && !out.empty? ? paged(out.lines.map(&:chomp)) : say("no recent AVC denials")
+      end
+
+    else
+      puts <<~TXT
+        selinux [status]               show SELinux mode and status
+        selinux mode <enforcing|perm>  set SELinux mode (requires root)
+        selinux booleans [filter]      list SELinux booleans
+        selinux setsebool <name> <val> set a boolean persistently (on/off)
+        selinux context <path>         show file security context
+        selinux restorecon <path>      restore default contexts (recursive)
+        selinux audit [n]              show recent AVC denials
+      TXT
+    end
+  end
+
+  # ── firewall management ────────────────────────────────────────────────
+
+  def cmd_firewall(rest)
+    sub, args = rest&.split(" ", 2) || [nil, nil]
+    case sub&.downcase
+    when nil, "status"
+      cmd = <<~SH.gsub("\n", " ")
+        if command -v firewall-cmd >/dev/null 2>&1; then
+          echo "backend: firewalld";
+          firewall-cmd --state 2>&1;
+          echo "---";
+          firewall-cmd --get-active-zones 2>/dev/null;
+        elif command -v ufw >/dev/null 2>&1; then
+          echo "backend: ufw";
+          ufw status verbose 2>&1;
+        elif command -v nft >/dev/null 2>&1; then
+          echo "backend: nftables";
+          nft list ruleset 2>&1 | head -60;
+        elif command -v iptables >/dev/null 2>&1; then
+          echo "backend: iptables";
+          iptables -L -n --line-numbers 2>&1 | head -60;
+        else
+          echo "no firewall backend found";
+        fi
+      SH
+
+      if multi_target?
+        print_multi(parallel_request("exec", { cmd: cmd }, timeout: 15)) do |r|
+          p = r.payload
+          next ["error: #{p[:error]}"] if p&.dig(:error)
+          (p[:stdout]&.to_s || "(no output)").lines.map(&:chomp)
+        end
+      else
+        reply = request(target_ids.first, "exec", { cmd: cmd }, timeout: 15)
+        return unless reply
+        puts reply.payload[:stdout].to_s
+      end
+
+    when "list", "rules"
+      cmd = <<~SH.gsub("\n", " ")
+        if command -v firewall-cmd >/dev/null 2>&1; then
+          firewall-cmd --list-all 2>&1;
+        elif command -v ufw >/dev/null 2>&1; then
+          ufw status numbered 2>&1;
+        elif command -v nft >/dev/null 2>&1; then
+          nft list ruleset 2>&1;
+        elif command -v iptables >/dev/null 2>&1; then
+          iptables -L -n -v --line-numbers 2>&1;
+        else
+          echo "no firewall backend found";
+        fi
+      SH
+
+      if multi_target?
+        print_multi(parallel_request("exec", { cmd: cmd }, timeout: 15)) do |r|
+          p = r.payload
+          (p[:stdout]&.to_s || "(no output)").lines.map(&:chomp)
+        end
+      else
+        reply = request(target_ids.first, "exec", { cmd: cmd }, timeout: 15)
+        return unless reply
+        p = reply.payload
+        paged((p[:stdout]&.to_s || "").lines.map(&:chomp))
+      end
+
+    when "allow", "open"
+      return say("usage: firewall allow <port>[/proto]") unless args && !args.strip.empty?
+      port_spec = args.strip
+      port, proto = port_spec.split("/", 2)
+      proto ||= "tcp"
+
+      cmd = <<~SH.gsub("\n", " ")
+        if command -v firewall-cmd >/dev/null 2>&1; then
+          firewall-cmd --add-port=#{shell_escape("#{port}/#{proto}")} --permanent 2>&1 &&
+          firewall-cmd --reload 2>&1 && echo "OK: allowed #{port}/#{proto} (firewalld)";
+        elif command -v ufw >/dev/null 2>&1; then
+          ufw allow #{shell_escape("#{port}/#{proto}")} 2>&1 && echo "OK: allowed #{port}/#{proto} (ufw)";
+        elif command -v iptables >/dev/null 2>&1; then
+          iptables -A INPUT -p #{shell_escape(proto)} --dport #{shell_escape(port)} -j ACCEPT 2>&1 &&
+          echo "OK: allowed #{port}/#{proto} (iptables, not persistent)";
+        else
+          echo "no firewall backend found";
+        fi
+      SH
+
+      ids = target_ids
+      ids.each do |cid|
+        reply = request(cid, "exec", { cmd: cmd }, timeout: 15)
+        prefix = ids.size > 1 ? "[#{cid[0, 8]}] " : ""
+        if reply && reply.payload
+          out = (reply.payload[:stdout] || reply.payload[:stderr]).to_s.strip
+          say "#{prefix}#{out}"
+        else
+          say "#{prefix}timeout"
+        end
+      end
+
+    when "deny", "block", "close"
+      return say("usage: firewall deny <port>[/proto]") unless args && !args.strip.empty?
+      port_spec = args.strip
+      port, proto = port_spec.split("/", 2)
+      proto ||= "tcp"
+
+      ids = target_ids
+      names = ids.map { |i| i[0, 8] }.join(", ")
+      print "  \e[33mBlock port #{port}/#{proto} on #{names}? [y/N]\e[0m "
+      confirm = $stdin.gets&.chomp
+      return unless confirm&.downcase == "y"
+
+      cmd = <<~SH.gsub("\n", " ")
+        if command -v firewall-cmd >/dev/null 2>&1; then
+          firewall-cmd --remove-port=#{shell_escape("#{port}/#{proto}")} --permanent 2>&1;
+          firewall-cmd --reload 2>&1 && echo "OK: blocked #{port}/#{proto} (firewalld)";
+        elif command -v ufw >/dev/null 2>&1; then
+          ufw deny #{shell_escape("#{port}/#{proto}")} 2>&1 && echo "OK: blocked #{port}/#{proto} (ufw)";
+        elif command -v iptables >/dev/null 2>&1; then
+          iptables -A INPUT -p #{shell_escape(proto)} --dport #{shell_escape(port)} -j DROP 2>&1 &&
+          echo "OK: blocked #{port}/#{proto} (iptables, not persistent)";
+        else
+          echo "no firewall backend found";
+        fi
+      SH
+
+      ids.each do |cid|
+        reply = request(cid, "exec", { cmd: cmd }, timeout: 15)
+        prefix = ids.size > 1 ? "[#{cid[0, 8]}] " : ""
+        if reply && reply.payload
+          out = (reply.payload[:stdout] || reply.payload[:stderr]).to_s.strip
+          say "#{prefix}#{out}"
+        else
+          say "#{prefix}timeout"
+        end
+      end
+
+    when "drop", "rm", "delete"
+      return say("usage: firewall drop <rule-number|spec>") unless args && !args.strip.empty?
+      rule = args.strip
+
+      ids = target_ids
+      names = ids.map { |i| i[0, 8] }.join(", ")
+      print "  \e[31mDrop firewall rule '#{rule}' on #{names}? [y/N]\e[0m "
+      confirm = $stdin.gets&.chomp
+      return unless confirm&.downcase == "y"
+
+      cmd = <<~SH.gsub("\n", " ")
+        if command -v ufw >/dev/null 2>&1; then
+          yes | ufw delete #{shell_escape(rule)} 2>&1;
+        elif command -v iptables >/dev/null 2>&1; then
+          iptables -D INPUT #{shell_escape(rule)} 2>&1;
+        else
+          echo "drop by number supported for ufw/iptables; use firewall-cmd --remove-* for firewalld";
+        fi
+      SH
+
+      ids.each do |cid|
+        reply = request(cid, "exec", { cmd: cmd }, timeout: 10)
+        prefix = ids.size > 1 ? "[#{cid[0, 8]}] " : ""
+        if reply && reply.payload
+          out = (reply.payload[:stdout] || reply.payload[:stderr]).to_s.strip
+          say "#{prefix}#{out}"
+        else
+          say "#{prefix}timeout"
+        end
+      end
+
+    when "zones"
+      cmd = "firewall-cmd --get-zones 2>/dev/null && echo '---' && firewall-cmd --get-active-zones 2>/dev/null || echo 'firewalld not available'"
+      if multi_target?
+        print_multi(parallel_request("exec", { cmd: cmd }, timeout: 10)) do |r|
+          (r.payload[:stdout]&.to_s || "(no output)").lines.map(&:chomp)
+        end
+      else
+        reply = request(target_ids.first, "exec", { cmd: cmd }, timeout: 10)
+        return unless reply
+        puts reply.payload[:stdout].to_s
+      end
+
+    when "reload"
+      cmd = <<~SH.gsub("\n", " ")
+        if command -v firewall-cmd >/dev/null 2>&1; then
+          firewall-cmd --reload 2>&1;
+        elif command -v ufw >/dev/null 2>&1; then
+          ufw reload 2>&1;
+        else
+          echo "no reload command for current backend";
+        fi
+      SH
+      ids = target_ids
+      ids.each do |cid|
+        reply = request(cid, "exec", { cmd: cmd }, timeout: 10)
+        prefix = ids.size > 1 ? "[#{cid[0, 8]}] " : ""
+        if reply && reply.payload
+          say "#{prefix}#{reply.payload[:stdout]&.to_s&.strip}"
+        else
+          say "#{prefix}timeout"
+        end
+      end
+
+    else
+      puts <<~TXT
+        firewall [status]              show firewall status + backend
+        firewall list                  list all rules
+        firewall allow <port>[/proto]  open a port (default: tcp)
+        firewall deny <port>[/proto]   block a port (confirmation)
+        firewall drop <rule#>          delete a rule by number (confirmation)
+        firewall zones                 list firewalld zones
+        firewall reload                reload firewall rules
+
+        Auto-detects: firewalld, ufw, nftables, iptables
+      TXT
+    end
+  end
+
+  # ── user management ────────────────────────────────────────────────────
+
+  def cmd_users(rest)
+    sub, args = rest&.split(" ", 2) || [nil, nil]
+    case sub&.downcase
+    when nil, "list", "ls"
+      cmd = "awk -F: '$3 >= 1000 || $3 == 0 { printf \"%-16s %-6s %-6s %-20s %s\\n\", $1, $3, $4, $6, $7 }' /etc/passwd"
+
+      if multi_target?
+        print_multi(parallel_request("exec", { cmd: cmd }, timeout: 10)) do |r|
+          p = r.payload
+          next ["error: #{p[:error]}"] if p&.dig(:error)
+          lines = [format("%-16s %-6s %-6s %-20s %s", "USER", "UID", "GID", "HOME", "SHELL")]
+          lines += (p[:stdout]&.to_s || "").lines.map(&:chomp)
+          lines
+        end
+      else
+        reply = request(target_ids.first, "exec", { cmd: cmd }, timeout: 10)
+        return unless reply
+        p = reply.payload
+        puts format("  %-16s %-6s %-6s %-20s %s", "USER", "UID", "GID", "HOME", "SHELL")
+        puts "  " + "-" * 68
+        p[:stdout]&.to_s&.each_line { |l| puts "  #{l.chomp}" }
+      end
+
+    when "all"
+      cmd = "awk -F: '{ printf \"%-16s %-6s %-6s %-20s %s\\n\", $1, $3, $4, $6, $7 }' /etc/passwd"
+      reply = request(target_ids.first, "exec", { cmd: cmd }, timeout: 10)
+      return unless reply
+      p = reply.payload
+      puts format("  %-16s %-6s %-6s %-20s %s", "USER", "UID", "GID", "HOME", "SHELL")
+      puts "  " + "-" * 68
+      paged((p[:stdout]&.to_s || "").lines.map { |l| "  #{l.chomp}" })
+
+    when "add", "create"
+      return say("usage: users add <name> [--shell /bin/bash] [--home /home/x] [--groups g1,g2]") unless args && !args.empty?
+
+      tokens = args.split
+      username = tokens.shift
+      opts = {}
+      i = 0
+      while i < tokens.size
+        case tokens[i]
+        when "--shell", "-s"  then opts[:shell] = tokens[i + 1]; i += 2
+        when "--home", "-d"   then opts[:home] = tokens[i + 1]; i += 2
+        when "--groups", "-G" then opts[:groups] = tokens[i + 1]; i += 2
+        when "--uid", "-u"    then opts[:uid] = tokens[i + 1]; i += 2
+        when "--system"       then opts[:system] = true; i += 1
+        when "--no-home", "-M" then opts[:no_home] = true; i += 1
+        else i += 1
+        end
+      end
+
+      parts = ["useradd"]
+      parts << "-s #{shell_escape(opts[:shell])}" if opts[:shell]
+      parts << "-d #{shell_escape(opts[:home])}" if opts[:home]
+      parts << "-G #{shell_escape(opts[:groups])}" if opts[:groups]
+      parts << "-u #{shell_escape(opts[:uid])}" if opts[:uid]
+      parts << "-r" if opts[:system]
+      parts << "-M" if opts[:no_home]
+      parts << "-m" unless opts[:no_home]
+      parts << shell_escape(username)
+
+      ids = target_ids
+      ids.each do |cid|
+        reply = request(cid, "exec", { cmd: "#{parts.join(' ')} 2>&1 && echo 'OK: created #{username}'" }, timeout: 10)
+        prefix = ids.size > 1 ? "[#{cid[0, 8]}] " : ""
+        if reply && reply.payload
+          p = reply.payload
+          out = (p[:stdout] || p[:stderr]).to_s.strip
+          say "#{prefix}#{out}"
+        else
+          say "#{prefix}timeout"
+        end
+      end
+
+    when "delete", "del", "remove", "rm"
+      username = args&.strip
+      return say("usage: users delete <name>") unless username && !username.empty?
+
+      ids = target_ids
+      names = ids.map { |i| i[0, 8] }.join(", ")
+      print "  \e[31mDelete user '#{username}' on #{names}? [y/N]\e[0m "
+      confirm = $stdin.gets&.chomp
+      return unless confirm&.downcase == "y"
+
+      print "  \e[33mAlso remove home directory? [y/N]\e[0m "
+      rm_home = $stdin.gets&.chomp&.downcase == "y"
+
+      cmd = rm_home ? "userdel -r #{shell_escape(username)} 2>&1" : "userdel #{shell_escape(username)} 2>&1"
+
+      ids.each do |cid|
+        reply = request(cid, "exec", { cmd: "#{cmd} && echo 'OK: deleted #{username}'" }, timeout: 10)
+        prefix = ids.size > 1 ? "[#{cid[0, 8]}] " : ""
+        if reply && reply.payload
+          out = (reply.payload[:stdout] || reply.payload[:stderr]).to_s.strip
+          say "#{prefix}#{out}"
+        else
+          say "#{prefix}timeout"
+        end
+      end
+
+    when "passwd", "password"
+      username = args&.strip
+      return say("usage: users passwd <name>") unless username && !username.empty?
+      return say("users passwd requires a single client") if multi_target?
+
+      print "  New password: "
+      begin
+        system("stty -echo") rescue nil
+        password = $stdin.gets&.chomp
+      ensure
+        system("stty echo") rescue nil
+        puts
+      end
+      return say("cancelled") if password.nil? || password.empty?
+
+      print "  Confirm password: "
+      begin
+        system("stty -echo") rescue nil
+        confirm = $stdin.gets&.chomp
+      ensure
+        system("stty echo") rescue nil
+        puts
+      end
+      return say("passwords don't match") unless password == confirm
+
+      cmd = "echo #{shell_escape("#{username}:#{password}")} | chpasswd 2>&1 && echo 'OK: password set'"
+      reply = request(target_ids.first, "exec", { cmd: cmd }, timeout: 10)
+      return unless reply
+      out = (reply.payload[:stdout] || reply.payload[:stderr]).to_s.strip
+      say out
+
+    when "lock"
+      username = args&.strip
+      return say("usage: users lock <name>") unless username && !username.empty?
+
+      ids = target_ids
+      ids.each do |cid|
+        reply = request(cid, "exec", { cmd: "usermod -L #{shell_escape(username)} 2>&1 && echo 'OK: locked #{username}'" }, timeout: 10)
+        prefix = ids.size > 1 ? "[#{cid[0, 8]}] " : ""
+        if reply && reply.payload
+          say "#{prefix}#{(reply.payload[:stdout] || reply.payload[:stderr]).to_s.strip}"
+        else
+          say "#{prefix}timeout"
+        end
+      end
+
+    when "unlock"
+      username = args&.strip
+      return say("usage: users unlock <name>") unless username && !username.empty?
+
+      ids = target_ids
+      ids.each do |cid|
+        reply = request(cid, "exec", { cmd: "usermod -U #{shell_escape(username)} 2>&1 && echo 'OK: unlocked #{username}'" }, timeout: 10)
+        prefix = ids.size > 1 ? "[#{cid[0, 8]}] " : ""
+        if reply && reply.payload
+          say "#{prefix}#{(reply.payload[:stdout] || reply.payload[:stderr]).to_s.strip}"
+        else
+          say "#{prefix}timeout"
+        end
+      end
+
+    when "groups"
+      username = args&.strip
+      return say("usage: users groups <name>") unless username && !username.empty?
+
+      if multi_target?
+        print_multi(parallel_request("exec", { cmd: "id #{shell_escape(username)} 2>&1" }, timeout: 10)) do |r|
+          [(r.payload[:stdout] || r.payload[:stderr]).to_s.strip]
+        end
+      else
+        reply = request(target_ids.first, "exec", { cmd: "id #{shell_escape(username)} 2>&1" }, timeout: 10)
+        return unless reply
+        puts "  #{reply.payload[:stdout]&.to_s&.strip}"
+      end
+
+    when "addgroup"
+      parts = args&.split(" ", 2)
+      return say("usage: users addgroup <user> <group>") unless parts && parts.size == 2
+      username, group = parts.map(&:strip)
+
+      ids = target_ids
+      ids.each do |cid|
+        reply = request(cid, "exec", { cmd: "usermod -aG #{shell_escape(group)} #{shell_escape(username)} 2>&1 && echo 'OK: added #{username} to #{group}'" }, timeout: 10)
+        prefix = ids.size > 1 ? "[#{cid[0, 8]}] " : ""
+        if reply && reply.payload
+          say "#{prefix}#{(reply.payload[:stdout] || reply.payload[:stderr]).to_s.strip}"
+        else
+          say "#{prefix}timeout"
+        end
+      end
+
+    when "rmgroup"
+      parts = args&.split(" ", 2)
+      return say("usage: users rmgroup <user> <group>") unless parts && parts.size == 2
+      username, group = parts.map(&:strip)
+
+      ids = target_ids
+      ids.each do |cid|
+        reply = request(cid, "exec", { cmd: "gpasswd -d #{shell_escape(username)} #{shell_escape(group)} 2>&1" }, timeout: 10)
+        prefix = ids.size > 1 ? "[#{cid[0, 8]}] " : ""
+        if reply && reply.payload
+          say "#{prefix}#{(reply.payload[:stdout] || reply.payload[:stderr]).to_s.strip}"
+        else
+          say "#{prefix}timeout"
+        end
+      end
+
+    when "sudo", "sudoers"
+      if multi_target?
+        print_multi(parallel_request("exec", { cmd: "grep -v '^#' /etc/sudoers 2>/dev/null | grep -v '^$' && ls /etc/sudoers.d/ 2>/dev/null" }, timeout: 10)) do |r|
+          (r.payload[:stdout]&.to_s || "(no output)").lines.map(&:chomp)
+        end
+      else
+        reply = request(target_ids.first, "exec", { cmd: "echo '=== /etc/sudoers ===' && grep -v '^#' /etc/sudoers 2>/dev/null | grep -v '^$' && echo && echo '=== /etc/sudoers.d/ ===' && ls /etc/sudoers.d/ 2>/dev/null" }, timeout: 10)
+        return unless reply
+        paged((reply.payload[:stdout]&.to_s || "").lines.map(&:chomp))
+      end
+
+    when "lastlog", "last"
+      n = (args&.strip&.to_i rescue 20) || 20
+      cmd = "lastlog 2>/dev/null | head -#{n + 1} || last -#{n} 2>/dev/null"
+      if multi_target?
+        print_multi(parallel_request("exec", { cmd: cmd }, timeout: 10)) do |r|
+          (r.payload[:stdout]&.to_s || "(no output)").lines.map(&:chomp)
+        end
+      else
+        reply = request(target_ids.first, "exec", { cmd: cmd }, timeout: 10)
+        return unless reply
+        paged((reply.payload[:stdout]&.to_s || "").lines.map(&:chomp))
+      end
+
+    else
+      puts <<~TXT
+        users [list]                   list users (UID >= 1000 + root)
+        users all                      list ALL users (including system)
+        users add <name> [opts]        create user (--shell, --home, --groups, --uid, --system, --no-home)
+        users delete <name>            delete user (confirmation, optional home removal)
+        users passwd <name>            set password (single client only)
+        users lock <name>              lock user account
+        users unlock <name>            unlock user account
+        users groups <name>            show user's groups (id)
+        users addgroup <user> <group>  add user to group
+        users rmgroup <user> <group>   remove user from group
+        users sudo                     show sudoers configuration
+        users lastlog [n]              show recent logins
+      TXT
+    end
+  end
+
+  # ── SOCKS5 proxy ────────────────────────────────────────────────────────
+
+  def cmd_socks(rest)
+    sub, args = rest&.split(" ", 2) || [nil, nil]
+    case sub&.downcase
+    when "start", nil
+      port = (args || sub)&.strip&.to_i
+      return say("usage: socks <port>  or  socks start <port>") unless port && port > 0
+
+      sid = target_ids.first
+      return say("client offline") unless sid
+
+      begin
+        num = @tunnel_mgr.socks_start(sid, port)
+        say "SOCKS5 proxy ##{num}: 127.0.0.1:#{port} via #{@target[0,8]}"
+        say "  configure your app: SOCKS5 proxy at 127.0.0.1:#{port}"
+      rescue => e
+        say "socks failed: #{e.message}"
+      end
+
+    when "stop", "close"
+      num = args&.strip&.to_i
+      return say("usage: socks stop <#>") unless num && num > 0
+      if @tunnel_mgr.socks_stop(num)
+        say "stopped SOCKS5 proxy ##{num}"
+      else
+        say "SOCKS5 proxy ##{num} not found"
+      end
+
+    when "list", "ls"
+      proxies = @tunnel_mgr.list_socks
+      if proxies.empty?
+        say "no active SOCKS5 proxies"
+      else
+        fmt = "  %3s  %-24s %-12s %s"
+        puts format(fmt, "#", "LISTEN", "CLIENT", "CONNS")
+        puts "  " + "-" * 55
+        proxies.each do |p|
+          conns = @tunnel_mgr.connection_count(p.num)
+          puts format(fmt, p.num, "127.0.0.1:#{p.local_port}", p.client_id[0,10], conns.to_s)
+        end
+      end
+
+    else
+      if sub =~ /\A\d+\z/
+        cmd_socks("start #{sub}")
+        return
+      end
+      puts <<~TXT
+        socks <port>               start SOCKS5 proxy on port (via selected client)
+        socks stop <#>             stop a SOCKS5 proxy
+        socks list                 list active SOCKS5 proxies
+      TXT
     end
   end
 
@@ -2809,7 +3998,16 @@ class Shell
     print("\r\e[K#{line}\n")
   end
 
+  def waiter_register(req_id)
+    @waiter.register(req_id)
+  end
+
+  def waiter_unregister(req_id)
+    @waiter.unregister(req_id)
+  end
+
   def cleanup
+    @alert_mon.stop
     @tunnel_mgr.list.each { |t| @tunnel_mgr.close_listener(t.num) }
     @server.clients.keys.each { |id| @server.disconnect(id) }
     puts "bye"
@@ -2832,7 +4030,10 @@ class Shell
         script <sub> [args]     record/replay command macros
         scp <s>:<path> <d>:<path>  copy file between two clients
         history [n]            show command history
-        refresh                reload authorized client keys
+        keys <sub> [args]      manage authorized client keys
+        sweep <@grp|*> <cmd>   run command across fleet
+        grep <@grp|*> <path> <pat>  search files across fleet
+        alert <sub> [args]     health check alerts
         help                   show this help
         quit                   exit
 
@@ -2955,7 +4156,10 @@ class Shell
       \e[1mTunnels:\e[0m
         forward -L <lport>:<host>:<rport>   local forward (server listens)
         forward -R <rport>:<host>:<lport>   remote forward (client listens)
-        tunnels                             list active tunnels
+        socks <port>                        SOCKS5 proxy via client's network
+        socks stop <#>                      stop a SOCKS5 proxy
+        socks list                          list active proxies
+        tunnels                             list all tunnels + proxies
         tunnel close <#>                    close a tunnel
 
       \e[1mRoute:\e[0m
@@ -2964,6 +4168,36 @@ class Shell
         route del <dst>                     delete a route (guardrails)
         route replace <dst> via <gw>        add or replace a route
         route -h                            show full route help
+
+      \e[1mSELinux:\e[0m
+        selinux [status]               mode and status
+        selinux mode <enforcing|perm>  set SELinux mode
+        selinux booleans [filter]      list / search booleans
+        selinux setsebool <name> <val> set boolean (on/off, persistent)
+        selinux context <path>         show file security context
+        selinux restorecon <path>      restore default contexts
+        selinux audit [n]              recent AVC denials
+
+      \e[1mFirewall:\e[0m
+        firewall [status]              status + auto-detect backend
+        firewall list                  list all rules
+        firewall allow <port>[/proto]  open a port
+        firewall deny <port>[/proto]   block a port
+        firewall drop <rule#>          delete a rule
+        firewall zones                 firewalld zones
+        firewall reload                reload rules
+
+      \e[1mUsers:\e[0m
+        users [list]                   list users (UID >= 1000 + root)
+        users add <name> [opts]        create user
+        users delete <name>            delete user
+        users passwd <name>            set password
+        users lock / unlock <name>     lock/unlock account
+        users groups <name>            show groups
+        users addgroup <u> <g>         add to group
+        users rmgroup <u> <g>          remove from group
+        users sudo                     show sudoers
+        users lastlog [n]              recent logins
 
       \e[1mMeta:\e[0m
         info                   show client system info

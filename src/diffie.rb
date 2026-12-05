@@ -185,7 +185,7 @@ module Diffie
 
   module Framing
     HEADER_SIZE = 4
-    MAX_FRAME   = 500_000_000
+    MAX_FRAME   = 1_048_576
 
     def self.frame(record)
       record = record.b

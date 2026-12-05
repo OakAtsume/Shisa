@@ -1,13 +1,10 @@
-require "base64"
-
-# Client-side tunnel handler.
-# Responds to tunnel_open by connecting to the target host:port and
-# relaying data bidirectionally through the encrypted Diffie channel.
 module TunnelHandler
+  TUNNEL_BUF = 32768
+
   @@tunnels = {} of String => TCPSocket
+  @@rlisteners = {} of String => TCPServer
 
   def self.register(client : ProtocolClient)
-    # Server asks us to open a connection to a target.
     client.on("tunnel_open") do |env|
       conn_id = env.id
       next unless conn_id
@@ -24,24 +21,19 @@ module TunnelHandler
 
         client.send(Envelope.new("tunnel_ready", conn_id))
 
-        # Read from remote target and forward to server.
         spawn do
           begin
-            buffer = Bytes.new(4096)
+            buffer = Bytes.new(TUNNEL_BUF)
             loop do
               n = socket.read(buffer)
               break if n == 0
-
-              b64 = Base64.strict_encode(buffer[0, n])
-              data_payload = JSON.parse(
-                JSON.build { |j| j.object { j.field "data", b64 } }
-              )
-              client.send(Envelope.new("tunnel_data", conn_id, data_payload))
+              client.send_tunnel_data(conn_id, buffer[0, n])
             end
-          rescue
+          rescue ex
+            STDERR.puts "[tunnel] read error on #{conn_id}: #{ex.message}" if @@tunnels.has_key?(conn_id)
           ensure
             if @@tunnels.delete(conn_id)
-              client.send(Envelope.new("tunnel_close", conn_id))
+              client.send(Envelope.new("tunnel_close", conn_id)) rescue nil
             end
             socket.close rescue nil
           end
@@ -54,26 +46,21 @@ module TunnelHandler
       end
     end
 
-    # Incoming data from server's local socket → write to remote target.
-    client.on("tunnel_data") do |env|
-      conn_id = env.id
-      next unless conn_id
+    # Binary tunnel data from server → write to remote target.
+    client.on_binary_tunnel do |conn_id, data|
       socket = @@tunnels[conn_id]?
       next unless socket
 
-      b64 = env.payload.try(&.["data"]?.try(&.as_s))
-      next unless b64
-
       begin
-        socket.write(Base64.decode(b64))
-      rescue
+        socket.write(data)
+      rescue ex
+        STDERR.puts "[tunnel] write error on #{conn_id}: #{ex.message}"
         @@tunnels.delete(conn_id)
         socket.close rescue nil
-        client.send(Envelope.new("tunnel_close", conn_id))
+        client.send(Envelope.new("tunnel_close", conn_id)) rescue nil
       end
     end
 
-    # Server closed its end of the tunnel.
     client.on("tunnel_close") do |env|
       conn_id = env.id
       next unless conn_id
@@ -112,18 +99,17 @@ module TunnelHandler
 
               spawn do
                 begin
-                  buffer = Bytes.new(4096)
+                  buffer = Bytes.new(TUNNEL_BUF)
                   loop do
                     n = sock.read(buffer)
                     break if n == 0
-                    b64 = Base64.strict_encode(buffer[0, n])
-                    client.send(Envelope.new("tunnel_data", conn_id,
-                      JSON.parse(JSON.build { |j| j.object { j.field "data", b64 } })))
+                    client.send_tunnel_data(conn_id, buffer[0, n])
                   end
-                rescue
+                rescue ex
+                  STDERR.puts "[tunnel] rtunnel read error on #{conn_id}: #{ex.message}" if @@tunnels.has_key?(conn_id)
                 ensure
                   if @@tunnels.delete(conn_id)
-                    client.send(Envelope.new("tunnel_close", conn_id))
+                    client.send(Envelope.new("tunnel_close", conn_id)) rescue nil
                   end
                   sock.close rescue nil
                 end
@@ -148,6 +134,4 @@ module TunnelHandler
       tcp.try(&.close) rescue nil
     end
   end
-
-  @@rlisteners = {} of String => TCPServer
 end

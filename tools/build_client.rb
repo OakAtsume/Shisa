@@ -177,34 +177,42 @@ output_path = File.expand_path(opts[:output])
 
 if opts[:static]
   puts "[*] Building static binary via Docker (#{opts[:docker_image]})..."
+  out_name = File.basename(opts[:output])
+  uid_gid = "#{Process.uid}:#{Process.gid}"
+  build_and_strip = "crystal build client.cr" \
+    " -o /app/#{out_name}" \
+    " -Oz --single-module --release --static --no-debug" \
+    " --link-flags '-Wl,--gc-sections -Wl,--build-id=none'" \
+    " && strip --strip-all /app/#{out_name}" \
+    " && chown #{uid_gid} /app/#{out_name}"
   docker_cmd = [
     "docker", "run", "--rm",
-    "-v", "#{build_dir}:/app",
+    "-v", "#{build_dir}:/app:z",
     "-w", "/app",
     opts[:docker_image],
-    "crystal", "build", "client.cr",
-    "-o", "/app/#{File.basename(opts[:output])}",
-    "--release", "--static",
-    "--no-debug",
+    "sh", "-c", build_and_strip,
   ]
   puts "    #{docker_cmd.join(' ')}"
   unless system(*docker_cmd)
     FileUtils.rm_rf(build_dir)
     abort "\n[!] Docker build failed"
   end
-  built = File.join(build_dir, File.basename(opts[:output]))
+  built = File.join(build_dir, out_name)
 else
   puts "[*] Building binary..."
   build_cmd = [
     "crystal", "build", File.join(build_dir, "client.cr"),
     "-o", output_path,
+    "-Oz", "--single-module",
     "--release", "--no-debug",
+    "--link-flags", "-Wl,--gc-sections -Wl,--build-id=none",
   ]
   puts "    #{build_cmd.join(' ')}"
   unless system(*build_cmd)
     FileUtils.rm_rf(build_dir)
     abort "\n[!] Build failed"
   end
+  system("strip", "--strip-all", output_path)
   built = output_path
 end
 

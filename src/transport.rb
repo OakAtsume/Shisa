@@ -60,7 +60,7 @@ class SocketServer
       break unless client[:alive]
 
       begin
-        chunk = socket.recv(4096)
+        chunk = socket.recv(32768)
         if chunk.nil? || chunk.empty?
           disconnect(client_id)
           break

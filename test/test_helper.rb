@@ -3,6 +3,8 @@
 require "minitest/autorun"
 require "minitest/pride"
 require "tempfile"
+require "tmpdir"
+require "fileutils"
 require "ostruct"
 
 # Add project root to load path
@@ -20,6 +22,10 @@ class MockServer
 
   def on(event, &block)
     @handlers[event] = block
+  end
+
+  def on_binary_tunnel(&block)
+    @handlers["_binary_tunnel"] = block
   end
 
   def send_envelope(client_id, envelope)

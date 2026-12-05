@@ -5,13 +5,12 @@ require_relative "../src/storage"
 
 class StorageTest < Minitest::Test
   def setup
-    @tmpfile = Tempfile.new(["glob_test", ".json"])
-    @storage = ServerStorage.new(@tmpfile.path)
+    @tmpdir = Dir.mktmpdir("shisa_test")
+    @storage = ServerStorage.new(@tmpdir)
   end
 
   def teardown
-    @tmpfile.close
-    @tmpfile.unlink
+    FileUtils.rm_rf(@tmpdir)
   end
 
   # ── groups ──────────────────────────────────────────────────────────────
@@ -153,7 +152,7 @@ class StorageTest < Minitest::Test
 
   def test_scripts_persist
     @storage.set_script("deploy", %w[stop start])
-    reloaded = ServerStorage.new(@tmpfile.path)
+    reloaded = ServerStorage.new(@tmpdir)
     assert_equal %w[stop start], reloaded.get_script("deploy")
   end
 
@@ -165,7 +164,7 @@ class StorageTest < Minitest::Test
     @storage.set_alias("px", "hwid-x")
     @storage.set_note("hwid-x", "persistence check")
 
-    reloaded = ServerStorage.new(@tmpfile.path)
+    reloaded = ServerStorage.new(@tmpdir)
     assert_equal %w[hwid-x], reloaded.group_members("persist-test")
     assert_equal "hwid-x", reloaded.resolve_alias("px")
     assert_equal "persistence check", reloaded.get_note("hwid-x")

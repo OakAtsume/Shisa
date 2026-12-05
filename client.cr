@@ -63,7 +63,11 @@ class ProtocolClient
   end
 
   def send(env : Envelope) : Nil
-    send_raw(env.to_json.to_slice)
+    json = env.to_json.to_slice
+    msg = Bytes.new(1 + json.size)
+    msg[0] = MessageType::MSG_JSON
+    json.copy_to(msg + 1)
+    send_raw(msg)
   end
 
   def send(action : String) : Nil
@@ -73,6 +77,14 @@ class ProtocolClient
   def send(action : String, payload : Hash(String, String)) : Nil
     wrapped = payload.transform_values { |v| JSON::Any.new(v) }
     send(Envelope.new(action, payload: JSON::Any.new(wrapped)))
+  end
+
+  def send_tunnel_data(conn_id : String, data : Bytes) : Nil
+    msg = Bytes.new(1 + 12 + data.size)
+    msg[0] = MessageType::MSG_TUNNEL_DATA
+    conn_id.to_slice.copy_to(msg + 1)
+    data.copy_to(msg + 13)
+    send_raw(msg)
   end
 
   def send_raw(data : Bytes) : Nil
@@ -96,11 +108,15 @@ class ProtocolClient
     @dispatcher.on_unhandled(&block)
   end
 
-  def prepare_reconnect(host : String? = nil, port : Int32? = nil) : Nil
+  def on_binary_tunnel(&block : BinaryTunnelHandler)
+    @dispatcher.on_binary_tunnel(&block)
+  end
+
+  def prepare_reconnect(host : String = @host, port : Int32 = @port) : Nil
     @running = false
     @sock.disconnect rescue nil
-    @host = host if host
-    @port = port if port
+    @host = host
+    @port = port
     @sock = SocketManager.new(@host, @port, connect_timeout: 5.seconds)
     @session = Diffie::Session.new(Diffie::Role::Client)
   end
@@ -121,7 +137,7 @@ class ProtocolClient
 
   private def read_loop
     parser = Diffie::FrameParser.new
-    buffer = Bytes.new(4096)
+    buffer = Bytes.new(32768)
 
     while @running
       n = @sock.receive_bytes(buffer)

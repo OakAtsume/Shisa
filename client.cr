@@ -37,6 +37,7 @@ class ProtocolClient
     @dispatcher = Dispatcher.new
     @running = false
     @last_recv = Time.utc
+    @send_mutex = Mutex.new
   end
 
   def connect : Nil
@@ -88,7 +89,9 @@ class ProtocolClient
   end
 
   def send_raw(data : Bytes) : Nil
-    @sock.send_bytes(Diffie::Framing.frame(@session.encrypt(data)))
+    @send_mutex.synchronize do
+      @sock.send_bytes(Diffie::Framing.frame(@session.encrypt(data)))
+    end
   end
 
   def disconnect : Nil

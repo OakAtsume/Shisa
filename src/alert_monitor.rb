@@ -192,7 +192,12 @@ class AlertMonitor
     else
       hwid = @storage.resolve_alias(spec) || spec
       sid = socket_for_hwid(hwid)
-      sid ? [sid] : []
+      return [sid] if sid
+      @server.clients.each do |s, c|
+        hostname = c.dig(:sysinfo, :hostname)&.to_s
+        return [s] if hostname == spec
+      end
+      []
     end
   end
 
@@ -206,10 +211,16 @@ class AlertMonitor
 
   def socket_for_hwid(hwid)
     return nil unless hwid
+    match = nil
     @server.clients.each do |sid, _|
-      return sid if hwid_of(sid) == hwid
+      h = hwid_of(sid)
+      next unless h
+      if h == hwid || h.start_with?(hwid)
+        return sid if h == hwid
+        match = sid
+      end
     end
-    nil
+    match
   end
 
   def exec_on(sid, cmd, timeout: 10)

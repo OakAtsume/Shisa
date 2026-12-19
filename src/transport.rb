@@ -6,6 +6,8 @@ require_relative("diffie")
 
 class SocketServer
   HANDSHAKE_TIMEOUT = 10
+  PROTOCOL_VERSION  = "1.0"
+  BANNER            = "SHISA/#{PROTOCOL_VERSION}\r\n"
 
   attr_reader :clients
   attr_accessor :identity_key, :authorized_client_keys
@@ -140,6 +142,9 @@ class SocketServer
 
       begin
         Timeout.timeout(HANDSHAKE_TIMEOUT) do
+          # Send protocol banner before anything else
+          socket.write(BANNER)
+
           # X25519 key exchange: swap 32-byte public keys
           socket.write(session.local_public_key)
           clientreply = socket.read(Diffie::PUBKEY_BYTES)

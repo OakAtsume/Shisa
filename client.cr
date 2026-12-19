@@ -40,8 +40,16 @@ class ProtocolClient
     @send_mutex = Mutex.new
   end
 
+  EXPECTED_BANNER_PREFIX = "SHISA/"
+
   def connect : Nil
     @sock.connect
+
+    # Read protocol banner
+    banner = read_banner
+    unless banner.starts_with?(EXPECTED_BANNER_PREFIX)
+      raise Transport::ConnectionFailed.new("not a Shisa server (got: #{banner.inspect})")
+    end
 
     # X25519 key exchange
     @sock.send_bytes(@session.local_public_key)
@@ -126,6 +134,17 @@ class ProtocolClient
 
   def current_server : {String, Int32}
     {@host, @port}
+  end
+
+  private def read_banner : String
+    buf = IO::Memory.new
+    byte = Bytes.new(1)
+    32.times do
+      @sock.receive_fully(byte)
+      buf.write(byte)
+      break if byte[0] == '\n'.ord
+    end
+    buf.to_s.chomp
   end
 
   private def read_one_record : Bytes

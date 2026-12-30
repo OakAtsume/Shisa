@@ -403,6 +403,8 @@ class Shell
       \e[1mUpdate — Push Binary to Client\e[0m
 
       Push a new binary to the client's install path (in-place update).
+      Backs up the old binary to /tmp before replacing it. If the upload
+      fails, the backup is automatically restored.
 
       \e[1mUsage:\e[0m
         update <local-file>
@@ -411,11 +413,18 @@ class Shell
         update ./builds/shisa-client
         update /home/oak/builds/server1
 
+      \e[1mFlow:\e[0m
+        1. Backup current binary to /tmp/shisa.bak.<timestamp>
+        2. Remove old binary (avoids ETXTBSY on running executables)
+        3. Upload new binary
+        4. chmod +x
+        5. On failure: auto-restore from backup
+
       \e[1mNotes:\e[0m
-        Auto-detects the client's install path from its sysinfo.
+        Auto-detects the client's install path from sysinfo.
         Prompts for confirmation before overwriting.
-        Sets +x permission after upload.
         Client must be restarted to run the new version.
+        Remove the backup once confirmed working.
     HELP
 
     "forward" => <<~HELP,
@@ -2304,12 +2313,35 @@ class Shell
     confirm = $stdin.gets&.chomp
     return unless confirm&.downcase == "y"
 
+    esc_path = shell_escape(remote_path)
+    backup = "/tmp/shisa.bak.#{Time.now.to_i}"
+    esc_backup = shell_escape(backup)
+
+    say "backing up to #{backup}..."
+    reply = request(sid, "exec", { cmd: "cp #{esc_path} #{esc_backup} 2>&1" }, timeout: 10)
+    cp_out = reply&.payload&.dig(:stdout)&.to_s&.strip
+    if cp_out && !cp_out.empty? && cp_out.include?("No such file")
+      say "warning: backup failed (#{cp_out}), continuing anyway"
+    end
+
+    say "removing old binary..."
+    request(sid, "exec", { cmd: "rm -f #{esc_path}" }, timeout: 5)
+
+    say "uploading..."
     result = transfer_upload(sid, local_file, remote_path)
     if result[:success]
-      request(sid, "exec", { cmd: "chmod +x #{shell_escape(remote_path)}" }, timeout: 5)
-      say "updated #{remote_path} (#{fmt_bytes(result[:size])}). Client must be restarted to use the new version."
+      request(sid, "exec", { cmd: "chmod +x #{esc_path}" }, timeout: 5)
+      say "updated #{remote_path} (#{fmt_bytes(result[:size])}). Restart client to use the new version."
+      say "backup at #{backup} (rm when confirmed working)"
     else
-      say "update failed: #{result[:error]}"
+      say "upload failed: #{result[:error]}"
+      say "restoring from backup..."
+      restore = request(sid, "exec", { cmd: "mv #{esc_backup} #{esc_path} && chmod +x #{esc_path} 2>&1" }, timeout: 10)
+      if restore&.payload&.dig(:stdout)&.to_s&.strip&.empty?
+        say "restored from backup"
+      else
+        say "restore result: #{restore&.payload&.dig(:stdout)&.to_s&.strip}"
+      end
     end
   end
 

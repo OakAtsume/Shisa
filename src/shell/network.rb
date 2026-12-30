@@ -95,8 +95,8 @@ module Shell::Commands::Network
       begin
         sid = target_ids.first
         return say("client offline") unless sid
-        num = @tunnel_mgr.forward_local(sid, local_port, remote_host, remote_port)
-        say "tunnel ##{num}: 127.0.0.1:#{local_port} -> #{remote_host}:#{remote_port} via #{@target[0,8]}"
+        tid = @tunnel_mgr.forward_local(sid, local_port, remote_host, remote_port)
+        say "tunnel #{tid}: 127.0.0.1:#{local_port} -> #{remote_host}:#{remote_port} via #{@target[0,12]}"
       rescue => e
         say "forward failed: #{e.message}"
       end
@@ -112,8 +112,8 @@ module Shell::Commands::Network
       begin
         sid = target_ids.first
         return say("client offline") unless sid
-        num = @tunnel_mgr.forward_remote(sid, remote_port, local_host, local_port)
-        say "tunnel ##{num}: client:#{remote_port} -> #{local_host}:#{local_port} via #{@target[0,8]}"
+        tid = @tunnel_mgr.forward_remote(sid, remote_port, local_host, local_port)
+        say "tunnel #{tid}: client:#{remote_port} -> #{local_host}:#{local_port} via #{@target[0,12]}"
       rescue => e
         say "forward failed: #{e.message}"
       end
@@ -131,8 +131,8 @@ module Shell::Commands::Network
       say "no active tunnels"
       return
     end
-    fmt = "  %3s  %-5s %-24s %-24s %-10s %s"
-    puts format(fmt, "#", "TYPE", "LISTEN", "TARGET", "CLIENT", "CONNS")
+    fmt = "  %-4s  %-5s %-24s %-24s %-10s %s"
+    puts format(fmt, "ID", "TYPE", "LISTEN", "TARGET", "CLIENT", "CONNS")
     puts "  " + "-" * 80
     local_tunnels.each do |t|
       conns = @tunnel_mgr.connection_count(t.num)
@@ -164,15 +164,15 @@ module Shell::Commands::Network
     sub, args = rest&.split(" ", 2) || [nil, nil]
     case sub&.downcase
     when "close", "kill"
-      num = args&.strip&.to_i
-      return say("usage: tunnel close <#>") unless num && num > 0
-      if @tunnel_mgr.close_listener(num)
-        say "closed tunnel ##{num}"
+      tid = args&.strip
+      return say("usage: tunnel close <id>") if tid.nil? || tid.empty?
+      if @tunnel_mgr.close_listener(tid)
+        say "closed tunnel #{tid}"
       else
-        say "tunnel ##{num} not found"
+        say "tunnel #{tid} not found"
       end
     else
-      say "usage: tunnel close <#>"
+      say "usage: tunnel close <id>"
     end
   end
 
@@ -188,20 +188,20 @@ module Shell::Commands::Network
       return say("client offline") unless sid
 
       begin
-        num = @tunnel_mgr.socks_start(sid, port)
-        say "SOCKS5 proxy ##{num}: 127.0.0.1:#{port} via #{@target[0,8]}"
+        tid = @tunnel_mgr.socks_start(sid, port)
+        say "SOCKS5 proxy #{tid}: 127.0.0.1:#{port} via #{@target[0,12]}"
         say "  configure your app: SOCKS5 proxy at 127.0.0.1:#{port}"
       rescue => e
         say "socks failed: #{e.message}"
       end
 
     when "stop", "close"
-      num = args&.strip&.to_i
-      return say("usage: socks stop <#>") unless num && num > 0
-      if @tunnel_mgr.socks_stop(num)
-        say "stopped SOCKS5 proxy ##{num}"
+      tid = args&.strip
+      return say("usage: socks stop <id>") if tid.nil? || tid.empty?
+      if @tunnel_mgr.socks_stop(tid)
+        say "stopped SOCKS5 proxy #{tid}"
       else
-        say "SOCKS5 proxy ##{num} not found"
+        say "SOCKS5 proxy #{tid} not found"
       end
 
     when "list", "ls"
@@ -209,8 +209,8 @@ module Shell::Commands::Network
       if proxies.empty?
         say "no active SOCKS5 proxies"
       else
-        fmt = "  %3s  %-24s %-12s %s"
-        puts format(fmt, "#", "LISTEN", "CLIENT", "CONNS")
+        fmt = "  %-4s  %-24s %-12s %s"
+        puts format(fmt, "ID", "LISTEN", "CLIENT", "CONNS")
         puts "  " + "-" * 55
         proxies.each do |p|
           conns = @tunnel_mgr.connection_count(p.num)
@@ -225,7 +225,7 @@ module Shell::Commands::Network
       end
       puts <<~TXT
         socks <port>               start SOCKS5 proxy on port (via selected client)
-        socks stop <#>             stop a SOCKS5 proxy
+        socks stop <id>            stop a SOCKS5 proxy
         socks list                 list active SOCKS5 proxies
       TXT
     end

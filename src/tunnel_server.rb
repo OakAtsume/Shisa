@@ -37,20 +37,22 @@ class TunnelManager
     @rlisteners = {}
     @socks     = {}
     @conns     = {}
-    @next_num  = 1
     @mutex     = Mutex.new
     @ready     = {}
     register_handlers
   end
 
+  def next_id
+    loop do
+      id = SecureRandom.hex(2)
+      return id unless @listeners.key?(id) || @rlisteners.key?(id) || @socks.key?(id)
+    end
+  end
+
   def forward_local(client_id, local_port, remote_host, remote_port)
     tcp = TCPServer.new("127.0.0.1", local_port)
 
-    num = @mutex.synchronize do
-      n = @next_num
-      @next_num += 1
-      n
-    end
+    num = @mutex.synchronize { next_id }
 
     listener = TunnelListener.new(
       num:         num,
@@ -73,11 +75,7 @@ class TunnelManager
   def forward_remote(client_id, remote_port, local_host, local_port)
     listener_id = SecureRandom.hex(6)
 
-    num = @mutex.synchronize do
-      n = @next_num
-      @next_num += 1
-      n
-    end
+    num = @mutex.synchronize { next_id }
 
     rt = RemoteTunnel.new(
       num:         num,
@@ -173,11 +171,7 @@ class TunnelManager
   def socks_start(client_id, local_port, bind_addr: "127.0.0.1")
     tcp = TCPServer.new(bind_addr, local_port)
 
-    num = @mutex.synchronize do
-      n = @next_num
-      @next_num += 1
-      n
-    end
+    num = @mutex.synchronize { next_id }
 
     proxy = SocksProxy.new(
       num:         num,

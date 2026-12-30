@@ -209,15 +209,24 @@ class AlertMonitor
     (info[:hwid] || info["hwid"])&.to_s
   end
 
-  def socket_for_hwid(hwid)
-    return nil unless hwid
+  def socket_for_hwid(identity)
+    return nil unless identity
+    # Exact key_id match
+    @server.clients.each do |sid, c|
+      return sid if c[:key_id] == identity
+    end
+    # Exact HWID match
     match = nil
-    @server.clients.each do |sid, _|
+    @server.clients.each do |sid, c|
+      kid = c[:key_id]
       h = hwid_of(sid)
-      next unless h
-      if h == hwid || h.start_with?(hwid)
-        return sid if h == hwid
+      if kid&.start_with?(identity)
+        return sid if kid == identity
         match = sid
+      end
+      if h && (h == identity || h.start_with?(identity))
+        return sid if h == identity
+        match ||= sid
       end
     end
     match

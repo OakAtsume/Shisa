@@ -264,6 +264,46 @@ class ServerStorage
     recent_history(1000)
   end
 
+  # ── key bindings (key_id → HWID) ───────────────────────────────────────
+
+  def key_bindings
+    load_json("key_bindings") || {}
+  end
+
+  def get_key_binding(key_id)
+    key_bindings[key_id]
+  end
+
+  def bind_key(key_id, hwid, pubkey_hex: nil)
+    @mutex.synchronize do
+      kb = load_json("key_bindings") || {}
+      now = Time.now.strftime("%Y-%m-%d %H:%M:%S")
+      if kb[key_id]
+        kb[key_id]["last_seen"] = now
+        kb[key_id]["hwid"] = hwid if kb[key_id]["hwid"] == hwid
+      else
+        kb[key_id] = {
+          "hwid"       => hwid,
+          "pubkey"     => pubkey_hex,
+          "first_seen" => now,
+          "last_seen"  => now,
+        }
+      end
+      save_json("key_bindings", kb)
+      kb[key_id]
+    end
+  end
+
+  def update_key_hwid(key_id, new_hwid)
+    @mutex.synchronize do
+      kb = load_json("key_bindings") || {}
+      return unless kb[key_id]
+      kb[key_id]["hwid"] = new_hwid
+      kb[key_id]["last_seen"] = Time.now.strftime("%Y-%m-%d %H:%M:%S")
+      save_json("key_bindings", kb)
+    end
+  end
+
   # ── event logging ──────────────────────────────────────────────────────
 
   def log_event(event, data = {})

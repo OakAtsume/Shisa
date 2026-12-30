@@ -93,6 +93,8 @@ class Shell
   include Commands::Keys
   include Commands::Scripts
 
+  attr_reader :storage
+
   # ── lifecycle ────────────────────────────────────────────────────────────
 
   def initialize(server)
@@ -192,6 +194,8 @@ class Shell
   def completable_ids
     ids = []
     @server.clients.each do |sid, c|
+      kid = c[:key_id]&.to_s
+      ids << kid if kid && !kid.empty?
       info = c[:sysinfo] || {}
       hwid = (info[:hwid] || info["hwid"])&.to_s
       hostname = (info[:hostname] || info["hostname"])&.to_s
@@ -210,10 +214,17 @@ class Shell
       members = alive_group_members
       "\e[35m[@#{@group} (#{members.size})]\e[0m> "
     elsif @target
-      sid = socket_for_hwid(@target)
+      sid = socket_for_id(@target)
       label = if sid
         hostname = @server.clients.dig(sid, :sysinfo, :hostname)&.to_s
-        hostname && !hostname.empty? ? hostname : @target[0, 12]
+        al = @storage.alias_for(@target)
+        if al
+          al
+        elsif hostname && !hostname.empty?
+          hostname
+        else
+          @target[0, 12]
+        end
       else
         @target[0, 12]
       end
@@ -223,7 +234,11 @@ class Shell
     end
   end
 
-  # ── HWID helpers ─────────────────────────────────────────────────────────
+  # ── identity helpers ──────────────────────────────────────────────────────
+
+  def key_id_of(socket_id)
+    @server.clients.dig(socket_id, :key_id)&.to_s
+  end
 
   def hwid_of(socket_id)
     c = @server.clients[socket_id]
@@ -233,12 +248,31 @@ class Shell
     (info[:hwid] || info["hwid"])&.to_s
   end
 
-  def socket_for_hwid(hwid)
-    return nil unless hwid
+  # Primary lookup: match by key_id, then fall back to HWID.
+  # Accepts key_id, HWID, or prefix of either.
+  def socket_for_id(identity)
+    return nil unless identity
+    # Exact key_id match
+    @server.clients.each do |sid, c|
+      return sid if c[:key_id] == identity
+    end
+    # Exact HWID match
     @server.clients.each do |sid, _|
-      return sid if hwid_of(sid) == hwid
+      return sid if hwid_of(sid) == identity
+    end
+    # Prefix match (key_id first, then HWID)
+    @server.clients.each do |sid, c|
+      return sid if c[:key_id]&.start_with?(identity)
+    end
+    @server.clients.each do |sid, _|
+      h = hwid_of(sid)
+      return sid if h&.start_with?(identity)
     end
     nil
+  end
+
+  def socket_for_hwid(hwid)
+    socket_for_id(hwid)
   end
 
   # ── target helpers ───────────────────────────────────────────────────────
@@ -247,7 +281,7 @@ class Shell
     if @group
       alive_group_members
     elsif @target
-      sid = socket_for_hwid(@target)
+      sid = socket_for_id(@target)
       sid ? [sid] : []
     else
       []
@@ -255,7 +289,7 @@ class Shell
   end
 
   def alive_group_members
-    @storage.group_members(@group).filter_map { |hwid| socket_for_hwid(hwid) }
+    @storage.group_members(@group).filter_map { |id| socket_for_id(id) }
   end
 
   def multi_target?
@@ -277,7 +311,10 @@ class Shell
 
   def print_multi(results, &block)
     results.each do |cid, reply|
-      prefix = "\e[90m[#{cid[0,8]}]\e[0m "
+      label = @server.clients.dig(cid, :sysinfo, :hostname)&.to_s
+      label = @server.clients.dig(cid, :key_id)&.to_s&.slice(0, 8) if label.nil? || label.empty?
+      label ||= cid[0, 8]
+      prefix = "\e[90m[#{label}]\e[0m "
       if reply
         lines = block.call(reply)
         lines.each { |l| puts "#{prefix}#{l}" } if lines
@@ -314,7 +351,7 @@ class Shell
   end
 
   def dispatch_client(cmd, rest)
-    if @target && !socket_for_hwid(@target)
+    if @target && !socket_for_id(@target)
       say "client #{@target[0,12]} disconnected"
       @target = nil
       return
@@ -454,9 +491,12 @@ class Shell
     )
   end
 
+  # Resolve a user-provided identifier to a stable identity (key_id or HWID).
+  # Priority: alias → exact key_id → exact HWID → prefix key_id → prefix HWID
+  #           → exact hostname → prefix hostname → socket_id prefix
   def resolve(id)
     if (aliased = @storage.resolve_alias(id))
-      if socket_for_hwid(aliased)
+      if socket_for_id(aliased)
         return aliased
       else
         say "alias '#{id}' → #{aliased[0,12]} (offline)"
@@ -464,33 +504,44 @@ class Shell
       end
     end
 
+    key_map = {}
     hwid_map = {}
     hostname_map = {}
     @server.clients.each do |sid, c|
+      kid = c[:key_id]
+      key_map[kid] = sid if kid
       hw = hwid_of(sid)
-      next unless hw
-      hwid_map[hw] = sid
+      hwid_map[hw] = sid if hw
       hname = c.dig(:sysinfo, :hostname)&.to_s
-      hostname_map[hname] = hw if hname && !hname.empty?
+      hostname_map[hname] = (kid || hw) if hname && !hname.empty?
     end
 
+    # Exact matches
+    return id if key_map.key?(id)
     return id if hwid_map.key?(id)
+
+    # Prefix matches — key_id first
+    kid_matches = key_map.keys.select { |k| k.start_with?(id) }
+    return kid_matches.first if kid_matches.size == 1
 
     hw_matches = hwid_map.keys.select { |h| h.start_with?(id) }
     return hw_matches.first if hw_matches.size == 1
 
-    hostname_map.each do |h, hw|
-      return hw if h.downcase == id.downcase
+    # Hostname
+    hostname_map.each do |h, identity|
+      return identity if h.downcase == id.downcase
     end
-
     hn_matches = hostname_map.select { |h, _| h.downcase.start_with?(id.downcase) }
     return hn_matches.values.first if hn_matches.size == 1
 
-    @server.clients.each do |sid, _|
-      return hwid_of(sid) if sid == id || sid.start_with?(id)
+    # Socket ID prefix (backward compat)
+    @server.clients.each do |sid, c|
+      return (c[:key_id] || hwid_of(sid)) if sid == id || sid.start_with?(id)
     end
 
-    if hw_matches.size > 1
+    if kid_matches.size > 1
+      say "ambiguous key: #{kid_matches.map { |k| k[0,12] }.join(', ')}"
+    elsif hw_matches.size > 1
       say "ambiguous HWID: #{hw_matches.map { |h| h[0,12] }.join(', ')}"
     elsif hn_matches.size > 1
       say "ambiguous hostname: #{hn_matches.keys.join(', ')}"

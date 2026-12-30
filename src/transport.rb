@@ -2,6 +2,7 @@ require "socket"
 require "securerandom"
 require "thread"
 require "timeout"
+require "digest"
 require_relative("diffie")
 
 class SocketServer
@@ -174,7 +175,11 @@ class SocketServer
           raise Diffie::HandshakeError, "auth response: short read" unless record && record.bytesize == length
 
           response = session.decrypt(record)
-          session.verify_auth(response, @authorized_client_keys)
+          peer_pubkey = session.verify_auth(response, @authorized_client_keys)
+
+          key_fingerprint = Digest::SHA256.hexdigest(peer_pubkey)[0, 16]
+          @clients[clientId][:peer_pubkey] = peer_pubkey.unpack1("H*")
+          @clients[clientId][:key_id] = key_fingerprint
 
           socket.setsockopt(Socket::SOL_SOCKET, Socket::SO_KEEPALIVE, true)
 

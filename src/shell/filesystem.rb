@@ -78,16 +78,21 @@ module Shell::Commands::Filesystem
     ids.each do |sid|
       c = @server.clients[sid]
       next unless c
+      kid = key_id_of(sid)
       hwid = hwid_of(sid)
-      puts "\e[1m#{hwid || sid}\e[0m" if ids.size > 1
+      identity = kid || hwid || sid
+      puts "\e[1m#{identity}\e[0m" if ids.size > 1
+      puts format("  \e[1m%-18s\e[0m %s", "key_id", kid) if kid
       info = c[:sysinfo] || {}
       if info.empty?
         say "  no system info"
       else
         info.each { |k, v| puts format("  \e[1m%-18s\e[0m %s", k, v) }
       end
-      note = hwid && @storage.get_note(hwid)
+      note = @storage.get_note(identity)
       puts format("  \e[1m%-18s\e[0m %s", "note", note) if note
+      ali = @storage.alias_for(identity)
+      puts format("  \e[1m%-18s\e[0m %s", "alias", ali) if ali
       puts if ids.size > 1
     end
   end

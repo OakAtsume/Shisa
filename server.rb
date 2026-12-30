@@ -32,7 +32,9 @@ server.on("_connect") do |clientId, srv, _env|
 end
 
 server.on("_disconnect") do |clientId, srv, env|
-  say "[-] #{clientId[0,8]} disconnected"
+  key_id = srv.clients.dig(clientId, :key_id)
+  label = key_id ? key_id[0, 12] : clientId[0, 8]
+  say "[-] #{label} disconnected"
   shell.on_client_disconnect(clientId)
 end
 
@@ -43,7 +45,27 @@ server.on("stablish") do |clientId, srv, env|
   srv.clients[clientId][:connected_at] = Time.now
   hwid     = (env.payload[:hwid]     rescue "unknown")
   hostname = (env.payload[:hostname] rescue "unknown")
-  say "[*] Established #{clientId[0,8]} (#{hostname}, HWID: #{hwid.to_s[0,12]}…)"
+  key_id   = srv.clients[clientId][:key_id]
+
+  if key_id && hwid && hwid != "unknown"
+    binding = shell.storage.get_key_binding(key_id)
+    if binding
+      if binding["hwid"] != hwid.to_s
+        say "\e[33m[!] Key #{key_id[0,12]} HWID changed: #{binding['hwid'][0,12]} → #{hwid.to_s[0,12]} (#{hostname})\e[0m"
+        shell.storage.log_event("hwid_change", {
+          "key_id"   => key_id,
+          "old_hwid" => binding["hwid"],
+          "new_hwid" => hwid.to_s,
+          "hostname" => hostname.to_s,
+        })
+      end
+      shell.storage.bind_key(key_id, hwid.to_s)
+    else
+      shell.storage.bind_key(key_id, hwid.to_s, pubkey_hex: srv.clients[clientId][:peer_pubkey])
+    end
+  end
+
+  say "[*] Established #{key_id ? key_id[0,12] : clientId[0,8]} (#{hostname}, HWID: #{hwid.to_s[0,12]}…)"
 end
 
 # ── keepalive ────────────────────────────────────────────────────────────────

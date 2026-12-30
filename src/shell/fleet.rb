@@ -15,7 +15,7 @@ module Shell::Commands::Fleet
         say "no group '#{gname}'"
         return
       end
-      members = @storage.group_members(gname).select { |hwid| socket_for_hwid(hwid) }
+      members = @storage.group_members(gname).select { |mid| socket_for_id(mid) }
       if members.empty?
         say "group '#{gname}' has no online members"
         return
@@ -26,14 +26,14 @@ module Shell::Commands::Fleet
       return
     end
 
-    hwid = resolve(id)
-    return unless hwid
+    identity = resolve(id)
+    return unless identity
     @group  = nil
-    @target = hwid
+    @target = identity
 
-    sid = socket_for_hwid(hwid)
+    sid = socket_for_id(identity)
     hostname = sid && @server.clients.dig(sid, :sysinfo, :hostname)&.to_s
-    label = hostname && !hostname.empty? ? "#{hwid[0,12]} (#{hostname})" : hwid[0,12]
+    label = hostname && !hostname.empty? ? "#{identity[0,12]} (#{hostname})" : identity[0,12]
     say "selected \e[1m#{label}\e[0m"
   end
 
@@ -43,20 +43,21 @@ module Shell::Commands::Fleet
       say "no clients connected"
       return
     end
-    fmt = "  %1s %-12s %-20s %-12s %-10s %-18s %-8s %s"
-    puts format(fmt, "", "HWID", "HOST", "HOSTNAME", "USER", "OS", "PING", "UPTIME")
-    puts "  " + "-" * 100
+    fmt = "  %1s %-16s %-20s %-12s %-10s %-18s %-8s %s"
+    puts format(fmt, "", "KEY", "HOST", "HOSTNAME", "USER", "OS", "PING", "UPTIME")
+    puts "  " + "-" * 104
     clients.each do |sid, c|
       host  = "#{c[:host][0]}:#{c[:host][1]}"
       info  = c[:sysinfo] || {}
-      hwid  = (info[:hwid] || info["hwid"] || "-").to_s
+      key_id = c[:key_id]&.to_s || "-"
       hname = (info[:hostname] || info["hostname"] || "-").to_s
       os    = (info[:os_name]  || info["os_name"]  || "-").to_s
       user  = (info[:sudo_user] || info["sudo_user"])&.to_s
       user  = nil if user == "unknown" || user.nil? || user.empty?
       user ||= "root" if (info[:pid] || info["pid"])&.to_s == "1"
       user ||= "-"
-      marker = (@target && hwid == @target) ? "*" : " "
+      identity = c[:key_id] || hwid_of(sid)
+      marker = (@target && identity == @target) ? "*" : " "
 
       lat = c[:latency_ms]
       ping_str = lat ? "#{lat}ms" : "-"
@@ -73,9 +74,9 @@ module Shell::Commands::Fleet
         "-"
       end
 
-      puts format(fmt, marker, hwid[0,12], host, hname[0,12], user[0,10], os[0,18], ping_str, uptime_str)
-      ali = @storage.alias_for(hwid)
-      note = @storage.get_note(hwid)
+      puts format(fmt, marker, key_id[0,16], host, hname[0,12], user[0,10], os[0,18], ping_str, uptime_str)
+      ali = @storage.alias_for(identity)
+      note = @storage.get_note(identity)
       extra = [ali ? "alias:#{ali}" : nil, note].compact
       puts "    \e[90m#{extra.join(" | ")}\e[0m" unless extra.empty?
     end

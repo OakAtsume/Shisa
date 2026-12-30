@@ -1,5 +1,6 @@
 require "base64"
 require "digest/sha256"
+require "./src/utils/lz4"
 
 lib LibPTY
   fun forkpty(amaster : LibC::Int*, name : LibC::Char*, termp : Void*, winp : Void*) : LibC::PidT
@@ -89,8 +90,9 @@ class TransferState
   property sha256 : String
   property data : IO::Memory
   property received : Int64
+  property compressed : Bool
 
-  def initialize(@path : String, @total_size : Int64, @sha256 : String)
+  def initialize(@path : String, @total_size : Int64, @sha256 : String, @compressed : Bool = false)
     @data = IO::Memory.new
     @received = 0_i64
   end
@@ -263,16 +265,18 @@ module Handlers
             json.field "chunk_size", CHUNK_SIZE
             json.field "sha256", sha256
             json.field "filename", File.basename(full_path)
+            json.field "compressed", true
           end
         end)
         client.send(Envelope.new("transfer_start", req_id, start_payload))
 
-        # Send chunks as binary transfer frames
+        # Send LZ4-compressed chunks as binary transfer frames
         offset = 0
         while offset < total_size
           chunk_end = Math.min(offset + CHUNK_SIZE, total_size)
           chunk = data[offset...chunk_end]
-          client.send_transfer_data(req_id.not_nil!, chunk)
+          compressed = LZ4.compress(chunk)
+          client.send_transfer_data(req_id.not_nil!, compressed)
           offset = chunk_end
         end
 
@@ -294,18 +298,29 @@ module Handlers
       path = payload["path"].as_s
       total_size = payload["total_size"].as_i64
       sha256 = payload["sha256"].as_s
+      compressed = payload["compressed"]?.try(&.as_bool) || false
 
       transfers[req_id] = TransferState.new(
         path: File.expand_path(path, cwd),
         total_size: total_size,
-        sha256: sha256
+        sha256: sha256,
+        compressed: compressed
       )
     end
 
     client.on_binary_transfer do |req_id, data|
       if state = transfers[req_id]?
-        state.data.write(data)
-        state.received += data.size.to_i64
+        chunk = if state.compressed
+                  LZ4.decompress(data, max_output: CHUNK_SIZE)
+                else
+                  data
+                end
+        if state.received + chunk.size.to_i64 > state.total_size
+          STDERR.puts "[transfer] total decompressed size exceeds declared total_size, dropping"
+          next
+        end
+        state.data.write(chunk)
+        state.received += chunk.size.to_i64
       end
     end
 

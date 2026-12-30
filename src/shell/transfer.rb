@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 
+require "extlz4"
+
 module Shell::Commands::Transfer
+  LZ4_MAX_CHUNK = 65_536
   def cmd_download(rest)
     return puts COMMAND_HELP["download"] if ["-h", "--help", "?"].include?(rest&.strip)
     parts = rest&.split(" ", 2)
@@ -218,6 +221,7 @@ module Shell::Commands::Transfer
 
     total_size   = meta[:total_size].to_i
     expected_sha = meta[:sha256].to_s
+    compressed   = meta[:compressed] == true
     received     = 0
     chunks       = []
     done         = false
@@ -252,8 +256,11 @@ module Shell::Commands::Transfer
             next
           end
           next unless data
-          chunks << data
-          received += data.bytesize
+          chunk = compressed ? LZ4.block_decode(data, LZ4_MAX_CHUNK) : data
+          raise "decompressed chunk exceeds max size" if chunk.bytesize > LZ4_MAX_CHUNK
+          chunks << chunk
+          received += chunk.bytesize
+          raise "total decompressed size exceeds declared total_size" if received > total_size
           pct = total_size > 0 ? (received * 100.0 / total_size).round(1) : 100
           print "\r  #{fmt_bytes(received)} / #{fmt_bytes(total_size)} (#{pct}%)"
         end
@@ -288,13 +295,15 @@ module Shell::Commands::Transfer
 
     send_req(client_id, "transfer_push", {
       path: remote_path, total_size: total_size, chunk_size: CHUNK_SIZE, sha256: sha,
+      compressed: true,
     }, id: req_id)
 
     offset = 0
     while offset < total_size
       chunk_end = [offset + CHUNK_SIZE, total_size].min
       chunk     = data.byteslice(offset, chunk_end - offset)
-      send_binary_transfer(client_id, req_id, chunk)
+      compressed = LZ4.block_encode(chunk)
+      send_binary_transfer(client_id, req_id, compressed)
       offset = chunk_end
       pct = total_size > 0 ? (offset * 100.0 / total_size).round(1) : 100
       print "\r  #{fmt_bytes(offset)} / #{fmt_bytes(total_size)} (#{pct}%)"

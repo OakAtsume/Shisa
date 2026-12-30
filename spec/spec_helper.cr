@@ -35,6 +35,20 @@ class ProtocolClient
     @sent << Envelope.new(action, payload: JSON::Any.new(wrapped))
   end
 
+  def send_transfer_data(req_id : String, data : Bytes) : Nil
+  end
+
+  def send_shell_data(req_id : String, data : Bytes) : Nil
+  end
+
+  def on_binary_transfer(&block : BinaryTransferHandler)
+    @dispatcher.on_binary_transfer(&block)
+  end
+
+  def on_binary_shell(&block : BinaryShellHandler)
+    @dispatcher.on_binary_shell(&block)
+  end
+
   def disconnect : Nil
   end
 
@@ -57,7 +71,11 @@ class ProtocolClient
   # Dispatch an event as if it arrived from the network.
   def inject(event : String, id : String? = nil, payload : JSON::Any? = nil)
     env = Envelope.new(event, id, payload)
-    @dispatcher.dispatch(env.to_json.to_slice)
+    json_bytes = env.to_json.to_slice
+    framed = Bytes.new(1 + json_bytes.size)
+    framed[0] = MessageType::MSG_JSON
+    json_bytes.copy_to(framed.to_unsafe + 1, json_bytes.size)
+    @dispatcher.dispatch(framed)
   end
 end
 

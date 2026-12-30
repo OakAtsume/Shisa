@@ -4,6 +4,7 @@ RUN apk add --no-cache \
     openssl-dev openssl-libs-static \
     zlib-dev zlib-static \
     yaml-dev yaml-static \
+    lz4-dev lz4-static \
     gc-dev
 
 WORKDIR /src

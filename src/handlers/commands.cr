@@ -1,6 +1,7 @@
 require "base64"
 require "digest/sha256"
-require "./src/utils/lz4"
+require "socket"
+require "../utils/lz4"
 
 lib LibPTY
   fun forkpty(amaster : LibC::Int*, name : LibC::Char*, termp : Void*, winp : Void*) : LibC::PidT

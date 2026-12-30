@@ -36,6 +36,14 @@ describe Envelope do
   end
 end
 
+def frame_json(env : Envelope) : Bytes
+  json_bytes = env.to_json.to_slice
+  framed = Bytes.new(1 + json_bytes.size)
+  framed[0] = MessageType::MSG_JSON
+  json_bytes.copy_to(framed.to_unsafe + 1, json_bytes.size)
+  framed
+end
+
 describe Dispatcher do
   it "routes events to registered handlers" do
     d = Dispatcher.new
@@ -44,8 +52,8 @@ describe Dispatcher do
     d.on("ping") { |env| received << "ping:#{env.id}" }
     d.on("pong") { |env| received << "pong:#{env.id}" }
 
-    d.dispatch(Envelope.new("ping", "1").to_json.to_slice)
-    d.dispatch(Envelope.new("pong", "2").to_json.to_slice)
+    d.dispatch(frame_json(Envelope.new("ping", "1")))
+    d.dispatch(frame_json(Envelope.new("pong", "2")))
 
     received.should eq(["ping:1", "pong:2"])
   end
@@ -55,7 +63,7 @@ describe Dispatcher do
     unhandled = [] of String
     d.on_unhandled { |env| unhandled << env.event }
 
-    d.dispatch(Envelope.new("unknown").to_json.to_slice)
+    d.dispatch(frame_json(Envelope.new("unknown")))
     unhandled.should eq(["unknown"])
   end
 
@@ -67,7 +75,7 @@ describe Dispatcher do
     d.on("test") { |_| handled = true }
     d.on_unhandled { |_| fallback = true }
 
-    d.dispatch(Envelope.new("test").to_json.to_slice)
+    d.dispatch(frame_json(Envelope.new("test")))
     handled.should be_true
     fallback.should be_false
   end
@@ -79,11 +87,11 @@ describe Dispatcher do
     d.on("multi") { |_| count += 1 }
     d.on("multi") { |_| count += 1 }
 
-    d.dispatch(Envelope.new("multi").to_json.to_slice)
+    d.dispatch(frame_json(Envelope.new("multi")))
     count.should eq(2)
   end
 
-  it "silently ignores invalid JSON" do
+  it "silently ignores invalid data" do
     d = Dispatcher.new
     d.dispatch("not json at all".to_slice)
   end

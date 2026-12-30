@@ -28,6 +28,10 @@ class MockServer
     @handlers["_binary_tunnel"] = block
   end
 
+  def on_binary_shell(&block)
+    @handlers["_binary_shell"] = block
+  end
+
   def send_envelope(client_id, envelope)
     @sent << { client_id: client_id, envelope: envelope }
   end

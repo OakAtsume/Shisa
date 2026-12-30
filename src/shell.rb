@@ -12,6 +12,7 @@ require "fileutils"
 require "base64"
 require "timeout"
 require "readline"
+require "io/console"
 require_relative "storage"
 require_relative "tunnel_server"
 require_relative "alert_monitor"
@@ -934,6 +935,12 @@ class Shell
     b64 = env.payload&.dig(:data)&.to_s
     return unless b64 && !b64.empty?
     print Base64.decode64(b64)
+  end
+
+  def handle_binary_shell_output(session_id, data)
+    return unless @shell_active == session_id
+    $stdout.write(data.b)
+    $stdout.flush
   end
 
   def handle_shell_closed(env)
@@ -2621,9 +2628,9 @@ class Shell
     sid = target_ids.first
     return say("client offline") unless sid
 
-    req_id = SecureRandom.hex(4)
-    queue = @waiter.register(req_id)
-    send_req(sid, "shell_open", nil, id: req_id)
+    session_id = SecureRandom.hex(6)
+    queue = @waiter.register(session_id)
+    send_req(sid, "shell_open", { term: "xterm-256color" }, id: session_id)
 
     begin
       reply = Timeout.timeout(10) { queue.pop }
@@ -2636,42 +2643,87 @@ class Shell
       say "shell: timeout opening shell"
       return
     ensure
-      @waiter.unregister(req_id)
+      @waiter.unregister(session_id)
     end
 
-    @shell_active = req_id
+    # Send initial window size
+    rows, cols = IO.console&.winsize || [24, 80]
+    send_req(sid, "shell_resize", { rows: rows, cols: cols }, id: session_id)
+
+    @shell_active = session_id
     @shell_closed = false
     $current_prompt = ""
 
-    say "shell opened — type '~.' to return to shisa"
-    sleep 0.3
+    puts "shell opened — press ~. on a new line to return to shisa"
+
+    # SIGWINCH handler for terminal resize
+    prev_winch = trap("WINCH") do
+      if @shell_active
+        r, c = IO.console&.winsize || [24, 80]
+        send_req(sid, "shell_resize", { rows: r, cols: c }, id: @shell_active) rescue nil
+      end
+    end
 
     begin
-      loop do
-        break if @shell_closed
-        line = $stdin.gets
-        break if line.nil?
-        line = line.chomp
+      IO.console.raw do
+        after_newline = true
+        got_tilde = false
 
-        if line == "~."
-          break
-        end
+        loop do
+          break if @shell_closed
 
-        send_req(sid, "shell_data", { data: line + "\n" }, id: req_id)
+          readable = IO.select([$stdin], nil, nil, 0.1)
+          next unless readable
 
-        if line.strip == "exit"
-          sleep 0.5
-          break
+          begin
+            chunk = $stdin.read_nonblock(4096)
+          rescue IO::WaitReadable
+            next
+          rescue EOFError
+            break
+          end
+
+          break unless chunk && !chunk.empty?
+
+          out = String.new(capacity: chunk.bytesize)
+          done = false
+
+          chunk.each_byte do |b|
+            if got_tilde
+              got_tilde = false
+              if b == '.'.ord
+                done = true
+                break
+              elsif b == '~'.ord
+                out << '~'
+                after_newline = false
+              else
+                out << '~'
+                out << b.chr
+                after_newline = (b == 0x0D || b == 0x0A)
+              end
+            elsif after_newline && b == '~'.ord
+              got_tilde = true
+            else
+              out << b.chr
+              after_newline = (b == 0x0D || b == 0x0A)
+            end
+          end
+
+          break if done
+
+          @server.send_shell_data(sid, session_id, out) unless out.empty?
         end
       end
     rescue Interrupt
-      send_req(sid, "shell_data", { data: "\x03" }, id: req_id)
+      @server.send_shell_data(sid, session_id, "\x03")
       retry
     ensure
       @shell_active = nil
-      send_req(sid, "shell_close", nil, id: req_id) rescue nil
+      send_req(sid, "shell_close", nil, id: session_id) rescue nil
+      trap("WINCH", prev_winch || "DEFAULT") rescue trap("WINCH", "DEFAULT")
       $current_prompt = prompt_string
-      say "shell closed"
+      puts "\nshell closed"
     end
   end
 
@@ -4668,6 +4720,10 @@ class Shell
 
     @server.on("shell_output") do |_client_id, _srv, env|
       shell.handle_shell_output(env)
+    end
+
+    @server.on_binary_shell do |_client_id, _srv, session_id, data|
+      shell.handle_binary_shell_output(session_id, data)
     end
 
     @server.on("shell_closed") do |_client_id, _srv, env|

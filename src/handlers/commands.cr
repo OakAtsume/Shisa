@@ -1,6 +1,19 @@
 require "base64"
 require "digest/sha256"
 
+lib LibPTY
+  fun openpty(amaster : LibC::Int*, aslave : LibC::Int*, name : LibC::Char*, termp : Void*, winp : Void*) : LibC::Int
+
+  struct Winsize
+    ws_row : UInt16
+    ws_col : UInt16
+    ws_xpixel : UInt16
+    ws_ypixel : UInt16
+  end
+
+  TIOCSWINSZ = 0x5414_u64
+end
+
 # Monitors logged-in OS users and sends login/logout events to the server.
 module LoginMonitor
   @@running = false
@@ -92,6 +105,7 @@ module Handlers
     transfers = {} of String => TransferState
     listen_procs = {} of String => Process
     shell_procs = {} of String => Process
+    shell_masters = {} of String => IO::FileDescriptor
     memfiles = {} of String => Bytes
 
     # ── filesystem: cd ──────────────────────────────────────────────────
@@ -774,50 +788,56 @@ module Handlers
       end
     end
 
-    # ── interactive shell ──────────────────────────────────────────────────
+    # ── interactive shell (PTY-based) ────────────────────────────────────
 
     client.on("shell_open") do |env|
       req_id = env.id
       next unless req_id
 
       begin
-        process = Process.new("bash", ["-i"],
-          input: Process::Redirect::Pipe,
-          output: Process::Redirect::Pipe,
-          error: Process::Redirect::Pipe,
-          env: {"TERM" => "dumb"})
+        term = env.payload.try(&.["term"]?.try(&.as_s)) || "xterm-256color"
+
+        master_fd = uninitialized LibC::Int
+        slave_fd = uninitialized LibC::Int
+        if LibPTY.openpty(pointerof(master_fd), pointerof(slave_fd), nil, nil, nil) != 0
+          raise "openpty failed"
+        end
+
+        master_io = IO::FileDescriptor.new(master_fd)
+        slave_io = IO::FileDescriptor.new(slave_fd)
+
+        shell_path = ENV["SHELL"]? || "/bin/bash"
+        process = Process.new(shell_path, ["-l"],
+          input: slave_io,
+          output: slave_io,
+          error: slave_io,
+          env: {"TERM" => term, "LANG" => ENV.fetch("LANG", "en_US.UTF-8")})
+
+        slave_io.close
+
         shell_procs[req_id] = process
+        shell_masters[req_id] = master_io
+
         client.send(Envelope.new("shell_ready", req_id, build({"status" => "ok"})))
 
         spawn do
           begin
-            buffer = Bytes.new(4096)
+            buffer = Bytes.new(8192)
             loop do
-              n = process.output.read(buffer)
+              n = master_io.read(buffer)
               break if n == 0
-              b64 = Base64.strict_encode(buffer[0, n])
-              payload = JSON.parse(JSON.build { |j| j.object { j.field "data", b64 } })
-              client.send(Envelope.new("shell_output", req_id, payload))
+              client.send_shell_data(req_id, buffer[0, n])
             end
-          rescue
+          rescue IO::Error
+          rescue Errno
           ensure
             if shell_procs.delete(req_id)
+              shell_masters.delete(req_id)
+              master_io.close rescue nil
+              process.signal(Signal::HUP) rescue nil
+              spawn { process.wait rescue nil }
               client.send(Envelope.new("shell_closed", req_id))
             end
-          end
-        end
-
-        spawn do
-          begin
-            buffer = Bytes.new(4096)
-            loop do
-              n = process.error.read(buffer)
-              break if n == 0
-              b64 = Base64.strict_encode(buffer[0, n])
-              payload = JSON.parse(JSON.build { |j| j.object { j.field "data", b64 } })
-              client.send(Envelope.new("shell_output", req_id, payload))
-            end
-          rescue
           end
         end
       rescue ex
@@ -825,29 +845,39 @@ module Handlers
       end
     end
 
-    client.on("shell_data") do |env|
+    client.on_binary_shell do |session_id, data|
+      master = shell_masters[session_id]?
+      next unless master
+      begin
+        master.write(data)
+        master.flush
+      rescue IO::Error
+      end
+    end
+
+    client.on("shell_resize") do |env|
       req_id = env.id
       next unless req_id
-      process = shell_procs[req_id]?
-      next unless process
+      master = shell_masters[req_id]?
+      next unless master
 
-      data = env.payload.try(&.["data"]?.try(&.as_s))
-      next unless data
+      rows = env.payload.try(&.["rows"]?.try(&.as_i)) || 24
+      cols = env.payload.try(&.["cols"]?.try(&.as_i)) || 80
 
-      begin
-        process.input.print(data)
-        process.input.flush
-      rescue
-      end
+      ws = LibPTY::Winsize.new
+      ws.ws_row = rows.to_u16
+      ws.ws_col = cols.to_u16
+      LibC.ioctl(master.fd, LibPTY::TIOCSWINSZ, pointerof(ws))
     end
 
     client.on("shell_close") do |env|
       req_id = env.id
       next unless req_id
       process = shell_procs.delete(req_id)
+      master = shell_masters.delete(req_id)
       if process
-        process.input.close rescue nil
-        process.signal(Signal::TERM) rescue nil
+        master.try(&.close) rescue nil
+        process.signal(Signal::HUP) rescue nil
         spawn { process.wait rescue nil }
       end
     end

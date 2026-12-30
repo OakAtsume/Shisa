@@ -6,6 +6,7 @@ require_relative "transport"
 module MessageType
   MSG_JSON        = 0x00
   MSG_TUNNEL_DATA = 0x01
+  MSG_SHELL_DATA  = 0x02
 end
 
 # =============================================================================
@@ -36,6 +37,7 @@ module Protocol
       @handlers = Hash.new { |h, k| h[k] = [] }
       @fallback = nil
       @binary_tunnel_handler = nil
+      @binary_shell_handler  = nil
     end
 
     def on(event, &block)
@@ -50,6 +52,10 @@ module Protocol
       @binary_tunnel_handler = block
     end
 
+    def on_binary_shell(&block)
+      @binary_shell_handler = block
+    end
+
     def dispatch(client_id, server, raw)
       raw = raw.b if raw.is_a?(String)
       return if raw.empty?
@@ -62,6 +68,8 @@ module Protocol
         dispatch_json(client_id, server, payload)
       when MessageType::MSG_TUNNEL_DATA
         dispatch_binary_tunnel(client_id, server, payload)
+      when MessageType::MSG_SHELL_DATA
+        dispatch_binary_shell(client_id, server, payload)
       else
         $stderr.puts "[dispatch] unknown message type 0x#{type_byte.to_s(16).rjust(2, '0')} from #{client_id}, dropping"
       end
@@ -98,6 +106,24 @@ module Protocol
         end
       end
     end
+
+    def dispatch_binary_shell(client_id, server, payload)
+      if payload.bytesize < 13
+        $stderr.puts "[dispatch] binary shell too short from #{client_id} (#{payload.bytesize + 1} bytes)"
+        return
+      end
+
+      session_id = payload.byteslice(0, 12)
+      data = payload.byteslice(12, payload.bytesize - 12)
+
+      if @binary_shell_handler
+        begin
+          @binary_shell_handler.call(client_id, server, session_id, data)
+        rescue => ex
+          $stderr.puts "[shell] handler error on #{session_id}: #{ex.message}"
+        end
+      end
+    end
   end
 end
 
@@ -127,6 +153,10 @@ class ProtocolServer
     @dispatcher.on_binary_tunnel(&block)
   end
 
+  def on_binary_shell(&block)
+    @dispatcher.on_binary_shell(&block)
+  end
+
   def send_envelope(client_id, env)
     json = env.to_json
     msg = (MessageType::MSG_JSON.chr.b + json.b)
@@ -137,6 +167,14 @@ class ProtocolServer
     msg = String.new(capacity: 1 + 12 + data.bytesize)
     msg << MessageType::MSG_TUNNEL_DATA.chr.b
     msg << conn_id.b[0, 12]
+    msg << data.b
+    @transport.write(client_id, msg)
+  end
+
+  def send_shell_data(client_id, session_id, data)
+    msg = String.new(capacity: 1 + 12 + data.bytesize)
+    msg << MessageType::MSG_SHELL_DATA.chr.b
+    msg << session_id.b[0, 12]
     msg << data.b
     @transport.write(client_id, msg)
   end

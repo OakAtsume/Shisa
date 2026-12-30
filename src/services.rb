@@ -4,9 +4,10 @@ require "json"
 require_relative "transport"
 
 module MessageType
-  MSG_JSON        = 0x00
-  MSG_TUNNEL_DATA = 0x01
-  MSG_SHELL_DATA  = 0x02
+  MSG_JSON          = 0x00
+  MSG_TUNNEL_DATA   = 0x01
+  MSG_SHELL_DATA    = 0x02
+  MSG_TRANSFER_DATA = 0x03
 end
 
 # =============================================================================
@@ -36,8 +37,9 @@ module Protocol
     def initialize
       @handlers = Hash.new { |h, k| h[k] = [] }
       @fallback = nil
-      @binary_tunnel_handler = nil
-      @binary_shell_handler  = nil
+      @binary_tunnel_handler   = nil
+      @binary_shell_handler    = nil
+      @binary_transfer_handler = nil
     end
 
     def on(event, &block)
@@ -56,6 +58,10 @@ module Protocol
       @binary_shell_handler = block
     end
 
+    def on_binary_transfer(&block)
+      @binary_transfer_handler = block
+    end
+
     def dispatch(client_id, server, raw)
       raw = raw.b if raw.is_a?(String)
       return if raw.empty?
@@ -70,6 +76,8 @@ module Protocol
         dispatch_binary_tunnel(client_id, server, payload)
       when MessageType::MSG_SHELL_DATA
         dispatch_binary_shell(client_id, server, payload)
+      when MessageType::MSG_TRANSFER_DATA
+        dispatch_binary_transfer(client_id, server, payload)
       else
         $stderr.puts "[dispatch] unknown message type 0x#{type_byte.to_s(16).rjust(2, '0')} from #{client_id}, dropping"
       end
@@ -124,6 +132,24 @@ module Protocol
         end
       end
     end
+
+    def dispatch_binary_transfer(client_id, server, payload)
+      if payload.bytesize < 9
+        $stderr.puts "[dispatch] binary transfer too short from #{client_id} (#{payload.bytesize + 1} bytes)"
+        return
+      end
+
+      req_id = payload.byteslice(0, 8)
+      data = payload.byteslice(8, payload.bytesize - 8)
+
+      if @binary_transfer_handler
+        begin
+          @binary_transfer_handler.call(client_id, server, req_id, data)
+        rescue => ex
+          $stderr.puts "[transfer] handler error on #{req_id}: #{ex.message}"
+        end
+      end
+    end
   end
 end
 
@@ -157,6 +183,10 @@ class ProtocolServer
     @dispatcher.on_binary_shell(&block)
   end
 
+  def on_binary_transfer(&block)
+    @dispatcher.on_binary_transfer(&block)
+  end
+
   def send_envelope(client_id, env)
     json = env.to_json
     msg = (MessageType::MSG_JSON.chr.b + json.b)
@@ -175,6 +205,14 @@ class ProtocolServer
     msg = String.new(capacity: 1 + 12 + data.bytesize)
     msg << MessageType::MSG_SHELL_DATA.chr.b
     msg << session_id.b[0, 12]
+    msg << data.b
+    @transport.write(client_id, msg)
+  end
+
+  def send_transfer_data(client_id, req_id, data)
+    msg = String.new(capacity: 1 + 8 + data.bytesize)
+    msg << MessageType::MSG_TRANSFER_DATA.chr.b
+    msg << req_id.b[0, 8]
     msg << data.b
     @transport.write(client_id, msg)
   end

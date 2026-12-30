@@ -57,7 +57,7 @@ class Shell
     fs_reply exec_reply sys_reply net_reply session_reply
     memfile_reply cron_reply journal_reply daemon_reply svc_reply shell_ready
     find_reply pkg_reply
-    transfer_start transfer_chunk transfer_done transfer_error transfer_ack
+    transfer_start transfer_done transfer_error transfer_ack
   ].freeze
 
   module Commands; end
@@ -109,6 +109,8 @@ class Shell
     @recording = false
     @recording_name = nil
     @recording_commands = []
+    @transfer_chunks = {}
+    @transfer_chunks_mutex = Mutex.new
     register_reply_handlers
     setup_readline
     @alert_mon.start
@@ -425,6 +427,10 @@ class Shell
     @server.on("shell_closed") do |_client_id, _srv, env|
       shell.handle_shell_closed(env)
     end
+
+    @server.on_binary_transfer do |_client_id, _srv, req_id, data|
+      shell.handle_binary_transfer_chunk(req_id, data)
+    end
   end
 
   def request(client_id, event, payload = nil, timeout: 30)
@@ -547,6 +553,25 @@ class Shell
 
   def waiter_unregister(req_id)
     @waiter.unregister(req_id)
+  end
+
+  def handle_binary_transfer_chunk(req_id, data)
+    queue = @transfer_chunks_mutex.synchronize { @transfer_chunks[req_id] }
+    queue&.push(data.b)
+  end
+
+  def transfer_chunks_register(req_id)
+    q = Queue.new
+    @transfer_chunks_mutex.synchronize { @transfer_chunks[req_id] = q }
+    q
+  end
+
+  def transfer_chunks_unregister(req_id)
+    @transfer_chunks_mutex.synchronize { @transfer_chunks.delete(req_id) }
+  end
+
+  def send_binary_transfer(client_id, req_id, data)
+    @server.send_transfer_data(client_id, req_id, data)
   end
 
   def cleanup

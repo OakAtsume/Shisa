@@ -267,24 +267,13 @@ module Handlers
         end)
         client.send(Envelope.new("transfer_start", req_id, start_payload))
 
-        # Send chunks
+        # Send chunks as binary transfer frames
         offset = 0
-        index = 0
         while offset < total_size
           chunk_end = Math.min(offset + CHUNK_SIZE, total_size)
           chunk = data[offset...chunk_end]
-          b64 = Base64.strict_encode(chunk)
-
-          chunk_payload = JSON.parse(JSON.build do |json|
-            json.object do
-              json.field "index", index
-              json.field "data", b64
-            end
-          end)
-          client.send(Envelope.new("transfer_chunk", req_id, chunk_payload))
-
+          client.send_transfer_data(req_id.not_nil!, chunk)
           offset = chunk_end
-          index += 1
         end
 
         client.send(Envelope.new("transfer_done", req_id))
@@ -313,16 +302,10 @@ module Handlers
       )
     end
 
-    client.on("transfer_chunk") do |env|
-      req_id = env.id
-      next unless req_id
-
+    client.on_binary_transfer do |req_id, data|
       if state = transfers[req_id]?
-        b64 = env.payload.try(&.["data"]?.try(&.as_s))
-        next unless b64
-        chunk = Base64.decode(b64)
-        state.data.write(chunk)
-        state.received += chunk.bytesize.to_i64
+        state.data.write(data)
+        state.received += data.size.to_i64
       end
     end
 

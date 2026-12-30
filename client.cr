@@ -104,6 +104,14 @@ class ProtocolClient
     send_raw(msg)
   end
 
+  def send_transfer_data(req_id : String, data : Bytes) : Nil
+    msg = Bytes.new(1 + 8 + data.size)
+    msg[0] = MessageType::MSG_TRANSFER_DATA
+    req_id.to_slice[0, 8].copy_to(msg + 1)
+    data.copy_to(msg + 9)
+    send_raw(msg)
+  end
+
   def send_raw(data : Bytes) : Nil
     @send_mutex.synchronize do
       @sock.send_bytes(Diffie::Framing.frame(@session.encrypt(data)))
@@ -133,6 +141,10 @@ class ProtocolClient
 
   def on_binary_shell(&block : BinaryShellHandler)
     @dispatcher.on_binary_shell(&block)
+  end
+
+  def on_binary_transfer(&block : BinaryTransferHandler)
+    @dispatcher.on_binary_transfer(&block)
   end
 
   def prepare_reconnect(host : String = @host, port : Int32 = @port) : Nil

@@ -196,6 +196,7 @@ module Shell::Commands::Transfer
   def transfer_download(client_id, remote_path, local_path)
     req_id = SecureRandom.hex(4)
     queue  = @waiter.register(req_id)
+    chunk_queue = transfer_chunks_register(req_id)
     send_req(client_id, "transfer_request", { path: remote_path }, id: req_id)
 
     meta = nil
@@ -219,25 +220,42 @@ module Shell::Commands::Transfer
     expected_sha = meta[:sha256].to_s
     received     = 0
     chunks       = []
+    done         = false
+
+    # Drain JSON events (transfer_done/transfer_error) in a background thread
+    done_error = nil
+    drain = Thread.new do
+      begin
+        Timeout.timeout(600) do
+          env = queue.pop
+          case env.event
+          when "transfer_done"
+            done = true
+          when "transfer_error"
+            done_error = env.payload&.dig(:error) || "transfer error"
+            done = true
+          end
+        end
+      rescue Timeout::Error
+        done_error = "transfer timed out"
+        done = true
+      end
+    end
 
     begin
       Timeout.timeout(600) do
-        loop do
-          env = queue.pop
-          case env.event
-          when "transfer_chunk"
-            data = Base64.decode64(env.payload[:data].to_s)
-            chunks << data
-            received += data.bytesize
-            pct = total_size > 0 ? (received * 100.0 / total_size).round(1) : 100
-            print "\r  #{fmt_bytes(received)} / #{fmt_bytes(total_size)} (#{pct}%)"
-          when "transfer_done"
-            puts
-            break
-          when "transfer_error"
-            puts
-            return { success: false, error: env.payload&.dig(:error) || "transfer error" }
+        until done && chunk_queue.empty?
+          data = nil
+          begin
+            Timeout.timeout(1) { data = chunk_queue.pop }
+          rescue Timeout::Error
+            next
           end
+          next unless data
+          chunks << data
+          received += data.bytesize
+          pct = total_size > 0 ? (received * 100.0 / total_size).round(1) : 100
+          print "\r  #{fmt_bytes(received)} / #{fmt_bytes(total_size)} (#{pct}%)"
         end
       end
     rescue Timeout::Error
@@ -245,7 +263,11 @@ module Shell::Commands::Transfer
       return { success: false, error: "transfer timed out" }
     ensure
       @waiter.unregister(req_id)
+      transfer_chunks_unregister(req_id)
     end
+    puts
+
+    return { success: false, error: done_error } if done_error
 
     file_data = chunks.join.b
     sha = Digest::SHA256.hexdigest(file_data)
@@ -272,7 +294,7 @@ module Shell::Commands::Transfer
     while offset < total_size
       chunk_end = [offset + CHUNK_SIZE, total_size].min
       chunk     = data.byteslice(offset, chunk_end - offset)
-      send_req(client_id, "transfer_chunk", { index: offset / CHUNK_SIZE, data: Base64.strict_encode64(chunk) }, id: req_id)
+      send_binary_transfer(client_id, req_id, chunk)
       offset = chunk_end
       pct = total_size > 0 ? (offset * 100.0 / total_size).round(1) : 100
       print "\r  #{fmt_bytes(offset)} / #{fmt_bytes(total_size)} (#{pct}%)"

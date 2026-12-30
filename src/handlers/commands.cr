@@ -2,7 +2,10 @@ require "base64"
 require "digest/sha256"
 
 lib LibPTY
-  fun openpty(amaster : LibC::Int*, aslave : LibC::Int*, name : LibC::Char*, termp : Void*, winp : Void*) : LibC::Int
+  fun forkpty(amaster : LibC::Int*, name : LibC::Char*, termp : Void*, winp : Void*) : LibC::PidT
+  fun ioctl(fd : LibC::Int, request : LibC::ULong, ...) : LibC::Int
+  fun setenv(name : LibC::Char*, value : LibC::Char*, overwrite : LibC::Int) : LibC::Int
+  fun execlp(file : LibC::Char*, arg0 : LibC::Char*, ...) : LibC::Int
 
   struct Winsize
     ws_row : UInt16
@@ -104,7 +107,7 @@ module Handlers
     cwd = Dir.current
     transfers = {} of String => TransferState
     listen_procs = {} of String => Process
-    shell_procs = {} of String => Process
+    shell_pids = {} of String => LibC::PidT
     shell_masters = {} of String => IO::FileDescriptor
     memfiles = {} of String => Bytes
 
@@ -796,26 +799,31 @@ module Handlers
 
       begin
         term = env.payload.try(&.["term"]?.try(&.as_s)) || "xterm-256color"
+        shell_path = ENV["SHELL"]? || "/bin/bash"
+        lang = ENV.fetch("LANG", "en_US.UTF-8")
+
+        # Grab C pointers before fork
+        term_c = term.to_unsafe
+        lang_c = lang.to_unsafe
+        shell_c = shell_path.to_unsafe
+        arg_l = "-l".to_unsafe
 
         master_fd = uninitialized LibC::Int
-        slave_fd = uninitialized LibC::Int
-        if LibPTY.openpty(pointerof(master_fd), pointerof(slave_fd), nil, nil, nil) != 0
-          raise "openpty failed"
+        pid = LibPTY.forkpty(pointerof(master_fd), nil, nil, nil)
+
+        if pid < 0
+          raise "forkpty failed"
+        elsif pid == 0
+          # Child: set env and exec shell immediately
+          LibPTY.setenv("TERM", term_c, 1)
+          LibPTY.setenv("LANG", lang_c, 1)
+          LibPTY.execlp(shell_c, shell_c, arg_l, Pointer(UInt8).null)
+          LibC._exit(127)
         end
 
+        # Parent
         master_io = IO::FileDescriptor.new(master_fd)
-        slave_io = IO::FileDescriptor.new(slave_fd)
-
-        shell_path = ENV["SHELL"]? || "/bin/bash"
-        process = Process.new(shell_path, ["-l"],
-          input: slave_io,
-          output: slave_io,
-          error: slave_io,
-          env: {"TERM" => term, "LANG" => ENV.fetch("LANG", "en_US.UTF-8")})
-
-        slave_io.close
-
-        shell_procs[req_id] = process
+        shell_pids[req_id] = pid
         shell_masters[req_id] = master_io
 
         client.send(Envelope.new("shell_ready", req_id, build({"status" => "ok"})))
@@ -828,14 +836,13 @@ module Handlers
               break if n == 0
               client.send_shell_data(req_id, buffer[0, n])
             end
-          rescue IO::Error
-          rescue Errno
+          rescue IO::Error | Socket::Error
           ensure
-            if shell_procs.delete(req_id)
+            if shell_pids.delete(req_id)
               shell_masters.delete(req_id)
               master_io.close rescue nil
-              process.signal(Signal::HUP) rescue nil
-              spawn { process.wait rescue nil }
+              LibC.kill(pid, Signal::HUP.value)
+              spawn { LibC.waitpid(pid, out _status, 0) }
               client.send(Envelope.new("shell_closed", req_id))
             end
           end
@@ -867,18 +874,18 @@ module Handlers
       ws = LibPTY::Winsize.new
       ws.ws_row = rows.to_u16
       ws.ws_col = cols.to_u16
-      LibC.ioctl(master.fd, LibPTY::TIOCSWINSZ, pointerof(ws))
+      LibPTY.ioctl(master.fd, LibPTY::TIOCSWINSZ, pointerof(ws))
     end
 
     client.on("shell_close") do |env|
       req_id = env.id
       next unless req_id
-      process = shell_procs.delete(req_id)
+      child_pid = shell_pids.delete(req_id)
       master = shell_masters.delete(req_id)
-      if process
+      if child_pid
         master.try(&.close) rescue nil
-        process.signal(Signal::HUP) rescue nil
-        spawn { process.wait rescue nil }
+        LibC.kill(child_pid, Signal::HUP.value)
+        spawn { LibC.waitpid(child_pid, out _status, 0) }
       end
     end
 

@@ -165,26 +165,89 @@ class Shell
 
   # ── readline ─────────────────────────────────────────────────────────────
 
+  SUBCOMMANDS = {
+    "group"   => %w[create delete add remove list rename],
+    "tunnel"  => %w[close],
+    "socks"   => %w[start stop list],
+    "alert"   => %w[add remove list history clear],
+    "keys"    => %w[list add remove reload],
+    "note"    => %w[set clear],
+    "script"  => %w[save run list delete stop],
+    "service" => %w[status start stop restart enable disable list],
+    "cron"    => %w[list add remove],
+    "users"   => %w[list lock unlock lastlog],
+    "selinux" => %w[status],
+    "firewall"=> %w[status list add remove],
+    "memfile" => %w[write read list delete exec],
+    "escalate"=> %w[sudo su setuid script],
+    "pkg"     => %w[list install remove search update],
+    "sessions"=> %w[list listen stop],
+    "forward" => %w[-L -R],
+  }.freeze
+
+  ID_COMMANDS = %w[use kick alias group broadcast scp].freeze
+
+  LOCAL_PATH_COMMANDS = %w[upload update scp].freeze
+  REMOTE_PATH_COMMANDS = %w[cd cat ls download mkdir rm mv cp chmod du edit find].freeze
+
   def setup_readline
     shell = self
     Readline.completion_proc = proc do |input|
-      candidates = if shell.instance_variable_get(:@target) || shell.instance_variable_get(:@group)
-        CLIENT_COMMANDS
-      else
-        GLOBAL_COMMANDS
-      end
+      buf = Readline.line_buffer rescue input
+      parts = buf.strip.split(" ", -1)
+      cmd = parts[0]&.downcase
+      word_idx = parts.size - 1
 
-      if input.include?(" ")
-        nil
-      else
+      if word_idx == 0
+        # Completing the command name
+        candidates = if shell.instance_variable_get(:@target) || shell.instance_variable_get(:@group)
+          CLIENT_COMMANDS
+        else
+          GLOBAL_COMMANDS
+        end
         matches = candidates.select { |c| c.start_with?(input.downcase) }
-        buf = Readline.line_buffer rescue input
-        if buf&.start_with?("use ")
+      elsif word_idx == 1
+        # Completing first argument
+        if ID_COMMANDS.include?(cmd)
           ids = shell.send(:completable_ids)
           matches = ids.select { |c| c.start_with?(input) }
+        elsif SUBCOMMANDS.key?(cmd)
+          matches = SUBCOMMANDS[cmd].select { |s| s.start_with?(input.downcase) }
+        elsif LOCAL_PATH_COMMANDS.include?(cmd)
+          matches = shell.send(:complete_local_path, input)
+        elsif REMOTE_PATH_COMMANDS.include?(cmd)
+          matches = shell.send(:complete_remote_path, input)
         end
-        matches.empty? ? nil : matches
+      elsif word_idx >= 2
+        # Completing later arguments
+        sub = parts[1]&.downcase
+        if cmd == "group" && %w[add remove].include?(sub) && word_idx == 2
+          ids = shell.send(:completable_ids)
+          matches = ids.select { |c| c.start_with?(input) }
+        elsif cmd == "group" && %w[delete rename].include?(sub) && word_idx == 2
+          groups = shell.instance_variable_get(:@storage).group_names
+          matches = groups.select { |g| g.start_with?(input) }
+        elsif cmd == "alias" && word_idx == 2
+          ids = shell.send(:completable_ids)
+          matches = ids.select { |c| c.start_with?(input) }
+        elsif LOCAL_PATH_COMMANDS.include?(cmd)
+          matches = shell.send(:complete_local_path, input)
+        elsif REMOTE_PATH_COMMANDS.include?(cmd)
+          matches = shell.send(:complete_remote_path, input)
+        elsif cmd == "tunnel" && sub == "close"
+          matches = shell.send(:completable_tunnel_ids, input)
+        elsif cmd == "socks" && sub == "stop"
+          matches = shell.send(:completable_tunnel_ids, input)
+        end
       end
+
+      matches = [] if matches.nil?
+      if matches.size == 1 && matches.first.end_with?("/")
+        Readline.completion_append_character = ""
+      else
+        Readline.completion_append_character = " "
+      end
+      matches.empty? ? nil : matches
     end
     Readline.completion_append_character = " "
   end
@@ -205,6 +268,46 @@ class Shell
     @storage.all_aliases.each { |a, _| ids << a }
     @storage.all_groups.each { |g, _| ids << "@#{g}" }
     ids.uniq
+  end
+
+  def complete_local_path(input)
+    Dir.glob("#{input}*").map { |p| File.directory?(p) ? "#{p}/" : p }
+  rescue
+    []
+  end
+
+  def complete_remote_path(input)
+    return [] unless @target
+    sid = socket_for_id(@target)
+    return [] unless sid
+    begin
+      dir = input.empty? ? "." : input
+      is_partial = !input.end_with?("/") && !input.empty?
+      if is_partial
+        dir = File.dirname(input)
+        prefix = File.basename(input)
+      end
+      cmd = is_partial ?
+        "ls -1 #{shell_escape(dir)} 2>/dev/null | grep ^#{shell_escape(prefix)}" :
+        "ls -1 #{shell_escape(dir)} 2>/dev/null"
+      reply = request(sid, "exec", { cmd: cmd }, timeout: 3)
+      return [] unless reply
+      entries = reply.payload[:stdout].to_s.strip.lines.map(&:strip).reject(&:empty?)
+      base = is_partial ? dir : input
+      base = "" if base == "."
+      base = "#{base}/" unless base.empty? || base.end_with?("/")
+      entries.map { |e| "#{base}#{e}" }
+    rescue
+      []
+    end
+  end
+
+  def completable_tunnel_ids(input)
+    ids = []
+    @tunnel_mgr.list.each { |t| ids << t.num.to_s }
+    @tunnel_mgr.list_remote.each { |t| ids << t.num.to_s }
+    @tunnel_mgr.list_socks.each { |s| ids << s.num.to_s }
+    ids.select { |id| id.start_with?(input) }
   end
 
   # ── prompt ───────────────────────────────────────────────────────────────
